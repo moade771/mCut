@@ -188,6 +188,7 @@ static TABLE: &[(&str, [&str; 5])] = &[
     ("th_light", ["Glass Light", "Verre clair", "زجاجي فاتح", "Cristal claro", "Glas Hell"]),
     ("l_lang", ["Language", "Langue", "اللغة", "Idioma", "Sprache"]),
     ("c_magnet", ["Magnetic main track", "Piste principale magnétique", "مسار رئيسي مغناطيسي", "Pista principal magnética", "Magnetische Hauptspur"]),
+    ("c_attach", ["Sounds and titles move with the video", "Les sons et titres suivent la vidéo", "الأصوات والعناوين تتحرك مع الفيديو", "Sonidos y títulos siguen al vídeo", "Töne und Titel folgen dem Video"]),
     ("c_snap", ["Snapping", "Magnétisme", "الالتصاق", "Ajuste", "Einrasten"]),
     ("c_ripple", ["Delete closes gaps", "Supprimer referme les vides", "الحذف يغلق الفراغات", "Borrar cierra huecos", "Löschen schließt Lücken"]),
     ("c_gpu", ["GPU video decoding", "Décodage vidéo par le GPU", "فك ترميز الفيديو بالمعالج الرسومي", "Decodificación por GPU", "Video-Dekodierung per GPU"]),
@@ -222,6 +223,7 @@ static TABLE: &[(&str, [&str; 5])] = &[
     ]),
     // status messages
     ("msg_split", ["Split", "Coupé", "تم التقسيم", "Dividido", "Geteilt"]),
+    ("msg_deleted_with", ["Deleted, with {n} attached", "Supprimé, avec {n} clip(s) attaché(s)", "تم الحذف مع {n} من المقاطع المرتبطة", "Eliminado, con {n} vinculado(s)", "Gelöscht, mit {n} angehängten"]),
     ("msg_deleted", ["Deleted", "Supprimé", "تم الحذف", "Eliminado", "Gelöscht"]),
     ("msg_undo", ["Undo", "Annulé", "تراجع", "Deshecho", "Rückgängig"]),
     ("msg_redo", ["Redo", "Rétabli", "إعادة", "Rehecho", "Wiederholt"]),
@@ -271,6 +273,13 @@ static TABLE: &[(&str, [&str; 5])] = &[
         "المسار المغناطيسي: تبقى مقاطع الفيديو متلاصقة دون فراغات، والسحب يعيد ترتيبها.",
         "Pista magnética: los clips de vídeo quedan juntos sin huecos; arrastrar los reordena.",
         "Magnetische Spur: Videoclips bleiben lückenlos; Ziehen ordnet sie neu.",
+    ]),
+    ("h_attach", [
+        "When a cut moves the video, clips on other tracks stay on their moment of it. Lock a track to keep it in place.",
+        "Quand une coupe décale la vidéo, les clips des autres pistes restent sur leur moment. Verrouillez une piste pour la fixer.",
+        "عندما يحرك القص الفيديو تبقى مقاطع المسارات الأخرى على لحظتها. اقفل المسار لتثبيته.",
+        "Cuando un corte mueve el vídeo, los clips de otras pistas siguen en su momento. Bloquea una pista para fijarla.",
+        "Verschiebt ein Schnitt das Video, bleiben Clips anderer Spuren an ihrer Stelle darin. Spur sperren, um sie festzuhalten.",
     ]),
     ("h_snap", ["Snap to clip edges, the playhead and markers (S)", "Aligner sur les bords, la tête de lecture et les marqueurs (S)", "الالتصاق بحواف المقاطع والمؤشر والعلامات (S)", "Ajustar a bordes, cabezal y marcadores (S)", "An Clipkanten, Abspielkopf und Markern einrasten (S)"]),
     ("h_import", [
@@ -337,6 +346,7 @@ static TABLE: &[(&str, [&str; 5])] = &[
     ("mi_trim_start", ["Ripple Trim Start to Playhead", "Raccourcir le début à la tête", "قص البداية حتى المؤشر", "Recortar inicio al cabezal", "Anfang bis Abspielkopf kürzen"]),
     ("mi_trim_end", ["Ripple Trim End to Playhead", "Raccourcir la fin à la tête", "قص النهاية حتى المؤشر", "Recortar final al cabezal", "Ende bis Abspielkopf kürzen"]),
     ("mi_magnet", ["Magnetic Main Track", "Piste principale magnétique", "مسار رئيسي مغناطيسي", "Pista principal magnética", "Magnetische Hauptspur"]),
+    ("mi_attach", ["Sounds and Titles Move with the Video", "Les sons et titres suivent la vidéo", "الأصوات والعناوين تتحرك مع الفيديو", "Sonidos y títulos siguen al vídeo", "Töne und Titel folgen dem Video"]),
     ("mi_snap", ["Snapping", "Magnétisme", "الالتصاق", "Ajuste", "Einrasten"]),
     ("mi_marker", ["Add Marker", "Ajouter un marqueur", "إضافة علامة", "Añadir marcador", "Marker setzen"]),
     ("mi_next_edit", ["Go to Next Edit", "Montage suivant", "نقطة القطع التالية", "Siguiente edición", "Nächster Schnitt"]),

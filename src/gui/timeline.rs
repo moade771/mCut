@@ -1354,6 +1354,7 @@ pub(super) fn drag_move(a: &mut App, x: f32, y: f32) {
                     follow_links(&mut a.clips, &moves);
                 }
             }
+            follow(a, *mode == TrimMode::Ripple);
             invalidate_parts(a, false, true);
         }
         Drag::Shift { id, slide: is_slide, x0, before, moved, members } => {
@@ -1468,7 +1469,10 @@ pub(super) fn drag_end(a: &mut App) {
             changed(a);
         }
         Drag::Trim { moved: true, mode, members, .. } => {
-            if matches!(mode, TrimMode::Plain | TrimMode::Rate) {
+            a.rippled = mode == TrimMode::Ripple;
+            // (on the magnetic main track the others make room)
+            let on_main = a.s.magnetic && a.s.attach && members.iter().any(|m| find(&a.clips, *m).is_some_and(|i| Some(a.clips[i].track) == main));
+            if matches!(mode, TrimMode::Plain | TrimMode::Rate) && !on_main {
                 for m in &members {
                     if let Some(i) = find(&a.clips, *m) {
                         let (tr, s, e) = (a.clips[i].track, a.clips[i].start, a.clips[i].end());

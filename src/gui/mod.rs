@@ -168,6 +168,7 @@ enum W {
     Lang,
     UiScale,
     MagnetCheck,
+    AttachCheck,
     SnapCheck,
     RippleCheck,
     GpuCheck,
@@ -534,6 +535,10 @@ struct App {
     dlg_name: String,
     dlg_dir: PathBuf,
     dlg_magnet: bool,
+    /// The clips after the last edit and which track was the main one, see `follow_main`.
+    settled: (Vec<Clip>, Option<usize>),
+    /// This edit moves everything after it, also when the main track isn't magnetic.
+    rippled: bool,
     dlg_import: bool,
     /// The start window's recent projects (read when it opens).
     recent_info: Vec<crate::store::RecentInfo>,
@@ -1315,6 +1320,8 @@ pub fn run() -> Result<()> {
             num_edit: None,
             pref_tab: 0,
             edits: 0,
+            settled: (Vec::new(), None),
+            rippled: false,
             saved_edits: 0,
             last_save: std::time::Instant::now(),
             edit_ckpt: false,

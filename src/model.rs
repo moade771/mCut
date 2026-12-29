@@ -691,6 +691,181 @@ pub fn follow_links(clips: &mut [Clip], moves: &Moves) {
     }
 }
 
+/// Clips on other tracks (sound effects, titles, ...) belong to the moment of the main
+/// track they start on. After an edit of the main track from `before` to `clips`, put them
+/// back on that moment. What was moved by the edit itself is left where it is, unless
+/// `all` (a ripple edit shifts whole tracks, not knowing what belongs where). Returns
+/// whether the main track's clips changed.
+pub fn follow_main(before: &[Clip], clips: &mut [Clip], main: usize, tracks: &[TrackInfo], all: bool) -> bool {
+    let sorted = |v: &[Clip]| {
+        let mut m: Vec<Clip> = v.iter().filter(|c| c.track == main).cloned().collect();
+        m.sort_by_key(|c| c.start);
+        m
+    };
+    let (old, new) = (sorted(before), sorted(clips));
+    let places = |v: &[Clip]| -> Vec<(u32, i64, i64, i64)> { v.iter().map(|c| (c.id, c.start, c.end(), c.src_in)).collect() };
+    if places(&old) == places(&new) {
+        return false;
+    }
+    // Linked to the main track: `follow_links` moves these.
+    let on_main: Vec<u32> = old.iter().chain(&new).map(|c| c.link).filter(|l| *l != 0).collect();
+    // Clips linked to each other move together, with the first of them.
+    let mut lead: HashMap<u32, (i64, i64)> = HashMap::new();
+    let mut to: Vec<(usize, i64)> = Vec::new();
+    for (i, c) in clips.iter().enumerate() {
+        if c.track == main || on_main.contains(&c.link) || tracks.get(c.track).is_none_or(|t| t.locked) {
+            continue;
+        }
+        let Some(b) = before.iter().find(|b| b.id == c.id) else { continue };
+        if b.track != c.track || (b.start != c.start && !all) {
+            continue;
+        }
+        let by = moment_after(&old, &new, b.start) - b.start;
+        if c.link != 0 {
+            let l = lead.entry(c.link).or_insert((b.start, by));
+            if b.start < l.0 {
+                *l = (b.start, by);
+            }
+        }
+        to.push((i, b.start));
+        if c.link == 0 {
+            lead.insert(u32::MAX - i as u32, (b.start, by));
+        }
+    }
+    for (i, start) in to {
+        let key = if clips[i].link != 0 { clips[i].link } else { u32::MAX - i as u32 };
+        clips[i].start = (start + lead[&key].1).max(0);
+    }
+    true
+}
+
+/// Where the moment at `t` of the main track `old` is in `new` (both in order of time).
+fn moment_after(old: &[Clip], new: &[Clip], t: i64) -> i64 {
+    let now = |c: &Clip| new.iter().find(|n| n.id == c.id);
+    let near = |a: i64| if (a - t).abs() <= 2 { t } else { a };
+    let Some(last) = old.last() else { return t };
+    if t >= last.end() {
+        // After the end: stays as far behind it.
+        return old.iter().filter_map(now).map(|n| n.end()).max().map_or(t, |e| near(t + e - last.end()));
+    }
+    let Some(k) = old.iter().position(|c| c.contains(t)) else {
+        // In a gap: moves with what comes next.
+        return old.iter().filter(|c| c.start > t).find_map(|c| now(c).map(|n| near(t + n.start - c.start))).unwrap_or(t);
+    };
+    let o = &old[k];
+    let src = o.src_at(t);
+    if let Some(n) = now(o) {
+        // (slipped: other pictures, but at the same place)
+        if n.start == o.start && n.dur() == o.dur() {
+            return t;
+        }
+        if let Some(a) = time_of(o, n, t, src) {
+            return near(a);
+        }
+    }
+    // A piece that was cut off in the same edit.
+    let pieces = new.iter().filter(|n| n.media == o.media && !old.iter().any(|c| c.id == n.id));
+    if let Some(a) = pieces.filter_map(|n| time_of(o, n, t, src)).next() {
+        return near(a);
+    }
+    // That moment was cut out: where the pictures before and after it meet now.
+    let before = old[..=k].iter().rev().find_map(|c| {
+        let n = now(c)?;
+        let left = time_in(c, n.src_out);
+        (left <= t || c.id != o.id).then(|| n.end() - left)
+    });
+    let after = old[k..].iter().find_map(|c| {
+        let n = now(c)?;
+        (time_in(c, n.src_in) > t || c.start > t).then_some(n.start)
+    });
+    match (before, after) {
+        (Some(by), Some(next)) => near((t + by).min(next)),
+        (Some(by), None) => near(t + by),
+        (None, Some(next)) => next,
+        (None, None) => t,
+    }
+}
+
+/// When `n`, which was `o`, shows what `o` showed at `t` (`src`), if it still does.
+fn time_of(o: &Clip, n: &Clip, t: i64, src: i64) -> Option<i64> {
+    let same = n.start + t - o.start;
+    if n.src_in == o.src_in && n.contains(same) && n.src_at(same) == src {
+        return Some(same);
+    }
+    let at = time_in(n, src);
+    n.contains(at).then_some(at)
+}
+
+/// When `c` shows `src`, also before its start and after its end if it isn't in there.
+fn time_in(c: &Clip, src: i64) -> i64 {
+    let outside = |from: i64, d: i64| from + (d as f64 / c.speed.max(0.01) as f64).round() as i64;
+    if !c.remapped() {
+        return outside(c.start, src - c.src_in);
+    }
+    let (mut a, mut b) = (c.start, c.end());
+    if src < c.src_at(a) {
+        return outside(a, src - c.src_at(a)).min(a - 1);
+    }
+    if src > c.src_at(b) {
+        return outside(b, src - c.src_at(b)).max(b);
+    }
+    while a < b {
+        let m = a + (b - a) / 2;
+        if c.src_at(m) < src { a = m + 1 } else { b = m }
+    }
+    a
+}
+
+/// The clips that go when the main track's `ids` are deleted: they start on one of them and
+/// are over when it is (or half a second later). Music that plays on isn't one. None if the main track
+/// would be empty, there's nothing left to be in time with then.
+pub fn attached(clips: &[Clip], ids: &[u32], main: usize, tracks: &[TrackInfo]) -> Vec<u32> {
+    let gone: Vec<&Clip> = clips.iter().filter(|c| c.track == main && ids.contains(&c.id)).collect();
+    if gone.is_empty() || clips.iter().all(|c| c.track != main || ids.contains(&c.id)) {
+        return Vec::new();
+    }
+    let on_main = |c: &Clip| c.link != 0 && clips.iter().any(|m| m.track == main && m.link == c.link);
+    let goes = |c: &&Clip| {
+        let inside: i64 = gone.iter().map(|g| (c.end().min(g.end()) - c.start.max(g.start)).max(0)).sum();
+        c.track != main
+            && !ids.contains(&c.id)
+            && !on_main(c)
+            && tracks.get(c.track).is_some_and(|t| !t.locked)
+            && gone.iter().any(|g| g.contains(c.start))
+            && inside * 2 > c.dur()
+            && c.dur() - inside <= HNS / 2
+    };
+    clips.iter().filter(goes).map(|c| c.id).collect()
+}
+
+/// Clips that came to lie on top of each other when they followed the main track: the later
+/// one goes to a free track (a new one if none is).
+pub fn untangle(clips: &mut [Clip], main: usize, tracks: &mut Vec<TrackInfo>) {
+    let on_main: Vec<u32> = clips.iter().filter(|c| c.track == main && c.link != 0).map(|c| c.link).collect();
+    let free = |c: &Clip, tracks: &[TrackInfo]| c.track != main && !on_main.contains(&c.link) && tracks.get(c.track).is_some_and(|t| !t.locked);
+    let mut wait: Vec<usize> = (0..clips.len()).filter(|&i| free(&clips[i], tracks)).collect();
+    wait.sort_by_key(|&i| (clips[i].start, clips[i].id));
+    let mut placed: Vec<usize> = (0..clips.len()).filter(|i| !wait.contains(i)).collect();
+    for i in wait {
+        let (s, e, tr) = (clips[i].start, clips[i].end(), clips[i].track);
+        // (a hair is rounding)
+        let taken = |tr: usize| placed.iter().any(|&k| clips[k].track == tr && clips[k].end().min(e) - clips[k].start.max(s) > 100);
+        if taken(tr) {
+            let kind = tracks[tr].kind;
+            // Rather one above / below it, and none where another clip that waits is.
+            let mut other: Vec<usize> = tracks_of(tracks, kind).into_iter().filter(|&k| k != main && k != tr && !tracks[k].locked).collect();
+            other.sort_by_key(|&k| (k < tr, k));
+            let busy = |tr: usize| clips.iter().enumerate().any(|(k, c)| k != i && c.track == tr && c.end().min(e) - c.start.max(s) > 100);
+            let to = other.into_iter().find(|&k| !busy(k)).unwrap_or_else(|| {
+                tracks.push(TrackInfo::new(kind));
+                tracks.len() - 1
+            });
+            clips[i].track = to;
+        }
+        placed.push(i);
+    }
+}
+
 /// Remove clips; with `ripple`, later clips on the same track move left to close the gap.
 pub fn delete(clips: &mut Vec<Clip>, ids: &[u32], ripple: bool) {
     let mut gaps: Vec<(usize, i64, i64)> = clips.iter().filter(|c| ids.contains(&c.id)).map(|c| (c.track, c.start, c.end())).collect();
@@ -891,6 +1066,114 @@ mod tests {
         delete(&mut v, &[1], false);
         compact(&mut v, V1);
         assert_eq!(v[0].start, 0);
+    }
+
+    #[test]
+    fn effects_follow_the_main_track() {
+        let tracks = default_tracks();
+        // Three pieces of video, sounds at 2, 12 and 25 s, music from the start, one after the end.
+        let sound = |id: u32, start: i64, len: i64, track: usize| {
+            let mut s = c(id, start, len);
+            (s.track, s.media) = (track, 1);
+            s
+        };
+        let base = || vec![c(1, 0, 10), {
+            let mut b = c(2, 10, 10);
+            (b.src_in, b.src_out) = (10 * HNS, 20 * HNS);
+            b
+        }, {
+            let mut b = c(3, 20, 10);
+            (b.src_in, b.src_out) = (20 * HNS, 30 * HNS);
+            b
+        }, sound(4, 2, 1, 3), sound(5, 12, 1, 3), sound(6, 25, 1, 3), sound(7, 0, 28, A1), sound(8, 32, 1, 3)];
+        let starts = |v: &[Clip]| -> Vec<i64> { (4..=8).map(|id| find(v, id).map_or(-1, |i| v[i].start / (HNS / 10))).collect() };
+        let edit = |f: &dyn Fn(&mut Vec<Clip>)| {
+            let before = base();
+            let mut v = base();
+            f(&mut v);
+            let m = compact(&mut v, V1);
+            follow_links(&mut v, &m);
+            assert!(follow_main(&before, &mut v, V1, &tracks, false));
+            v
+        };
+        // The middle piece goes, with its sound; the music stays.
+        assert_eq!(attached(&base(), &[2], V1, &tracks), vec![5]);
+        assert_eq!(attached(&base(), &[1], V1, &tracks), vec![4]);
+        assert!(attached(&base(), &[1, 2, 3], V1, &tracks).is_empty());
+        let mut long = base();
+        long.push(sound(9, 11, 10, A1));
+        assert_eq!(attached(&long, &[2], V1, &tracks), vec![5]);
+        assert_eq!(starts(&edit(&|v| delete(v, &[2, 5], false))), vec![20, -1, 150, 0, 220]);
+        // (kept, it's where the pieces meet)
+        assert_eq!(starts(&edit(&|v| delete(v, &[2], false))), vec![20, 100, 150, 0, 220]);
+        // The first piece is cut from the left and right.
+        assert_eq!(starts(&edit(&|v| v[0].src_in = HNS)), vec![10, 110, 240, 0, 310]);
+        assert_eq!(starts(&edit(&|v| v[0].src_in = 5 * HNS)), vec![0, 70, 200, 0, 270]);
+        assert_eq!(starts(&edit(&|v| v[0].src_out = 5 * HNS)), vec![20, 70, 200, 0, 270]);
+        // Twice as fast: still on the same picture.
+        assert_eq!(starts(&edit(&|v| v[1].speed = 2.0)), vec![20, 110, 200, 0, 270]);
+        // Another order.
+        assert_eq!(starts(&edit(&|v| {
+            reorder(v, 3, 0);
+        })), vec![120, 220, 50, 100, 320]);
+        // Something new in between.
+        assert_eq!(starts(&edit(&|v| {
+            v.push(c(9, 10, 5));
+            reorder(v, 9, 9 * HNS);
+        })), vec![20, 170, 300, 0, 370]);
+        // Cut at 11 s and the left part deleted.
+        let mut before = base();
+        let r = split(&mut before, 2, 11 * HNS, &mut Ids(20)).unwrap();
+        let mut v = before.clone();
+        delete(&mut v, &[2], false);
+        compact(&mut v, V1);
+        follow_main(&before, &mut v, V1, &tracks, false);
+        assert_eq!((v[find(&v, r).unwrap()].start, starts(&v)), (10 * HNS, vec![20, 110, 240, 0, 310]));
+        // Neither a cut, a rolled edge nor a slipped clip moves anything.
+        let still = |f: &dyn Fn(&mut Vec<Clip>)| assert_eq!(starts(&edit(f)), vec![20, 120, 250, 0, 320]);
+        still(&|v| {
+            split(v, 1, HNS, &mut Ids(20));
+        });
+        still(&|v| {
+            roll_edit(v, 1, 2, 3 * HNS, None, None);
+        });
+        still(&|v| {
+            slip(v, 2, HNS, None);
+        });
+        // Locked tracks stay, and what the edit itself moved.
+        let mut locked = default_tracks();
+        locked[3].locked = true;
+        let mut v = base();
+        delete(&mut v, &[2], true);
+        follow_main(&base(), &mut v, V1, &locked, true);
+        assert_eq!(starts(&v), vec![20, 120, 250, 0, 320]);
+        let mut v = base();
+        delete(&mut v, &[2], true);
+        let i = find(&v, 5).unwrap();
+        v[i].start = 3 * HNS;
+        follow_main(&base(), &mut v, V1, &tracks, false);
+        assert_eq!(starts(&v), vec![20, 30, 150, 0, 220]);
+        // Nothing on the main track changed.
+        let mut v = base();
+        delete(&mut v, &[4], true);
+        assert!(!follow_main(&base(), &mut v, V1, &tracks, true));
+    }
+
+    #[test]
+    fn followers_make_room() {
+        let mut tracks = default_tracks();
+        let sound = |id: u32, start: i64, len: i64| {
+            let mut s = c(id, start, len);
+            s.track = 3;
+            s
+        };
+        let mut v = vec![c(1, 0, 20), sound(2, 1, 4), sound(3, 3, 1), sound(4, 3, 1), sound(5, 5, 1)];
+        untangle(&mut v, V1, &mut tracks);
+        let tr: Vec<usize> = v.iter().map(|c| c.track).collect();
+        assert_eq!((tr, tracks.len(), tracks[4].kind), (vec![0, 3, 2, 4, 3], 5, TrackKind::Audio));
+        let same = v.clone();
+        untangle(&mut v, V1, &mut tracks);
+        assert!(v.iter().zip(&same).all(|(a, b)| a.track == b.track) && tracks.len() == 5);
     }
 
     #[test]

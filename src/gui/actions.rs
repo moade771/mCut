@@ -53,6 +53,7 @@ pub(super) enum Command {
     TrimStart,
     TrimEnd,
     Magnet,
+    Attach,
     Snap,
     AddMarker,
     NextEdit,
@@ -182,6 +183,7 @@ pub(super) const MENUS: [(&str, &[MenuEntry]); 7] = [
             MenuEntry("mi_apply_atrans", "Ctrl+Shift+D", Some(C::ApplyAudioTransition)),
             SEP,
             MenuEntry("mi_magnet", "", Some(C::Magnet)),
+            MenuEntry("mi_attach", "", Some(C::Attach)),
             MenuEntry("mi_snap", "S", Some(C::Snap)),
             SEP,
             MenuEntry("mi_add_vtrack", "", Some(C::AddVTrack)),
@@ -223,6 +225,7 @@ pub(super) const MENUS: [(&str, &[MenuEntry]); 7] = [
 pub(super) fn cmd_checked(a: &App, c: Command) -> Option<bool> {
     Some(match c {
         C::Magnet => a.s.magnetic,
+        C::Attach => a.s.attach,
         C::Snap => a.s.snap,
         C::LinkedSel => a.s.linked,
         C::Mute => a.sel_media_clip().is_some_and(|c| c.muted),
@@ -281,6 +284,9 @@ pub(super) fn exec(a: &mut App, c: Command) {
         C::Undo => undo(a),
         C::Redo => redo(a),
         C::Cut => {
+            // (what goes with it comes back with it)
+            let more = attached_to_sel(a, a.s.ripple);
+            a.sel.extend(more);
             copy_sel(a);
             delete_sel(a, a.s.ripple);
         }
@@ -323,6 +329,10 @@ pub(super) fn exec(a: &mut App, c: Command) {
         }
         C::TrimStart | C::TrimEnd => ripple_trim_cmd(a, c == C::TrimStart),
         C::Magnet => toggle_magnet(a),
+        C::Attach => {
+            a.s.attach = !a.s.attach;
+            a.s.save();
+        }
         C::Snap => {
             a.s.snap = !a.s.snap;
             a.s.save();
@@ -498,6 +508,7 @@ fn reset_clip(a: &mut App) {
             if !a.clips[i].is_generated() {
                 a.clips[i].reset_look();
                 set_speed(&mut a.clips, id, 1.0);
+                a.rippled = true;
             }
         }
     }
@@ -511,6 +522,7 @@ fn ripple_trim_cmd(a: &mut App, head: bool) {
     match ripple_trim(&mut a.clips, tr, a.playhead, head) {
         Some(ph) => {
             a.msg = Some(t("msg_trimmed").into());
+            a.rippled = true;
             changed(a);
             seek(a, ph);
         }
@@ -805,6 +817,7 @@ pub(super) fn hint_text(a: &App, w: W) -> Option<String> {
         W::Linked => "h_linked",
 
         W::Magnet | W::MagnetCheck => "h_magnet",
+        W::AttachCheck => "h_attach",
         W::Snap | W::SnapCheck => "h_snap",
         W::Import => "h_import",
         W::NewBin => "h_new_bin",
@@ -917,6 +930,7 @@ pub(super) fn apply_select(a: &mut App, w: W, i: usize) {
             for id in ids {
                 if find(&a.clips, id).is_some_and(|k| !a.clips[k].is_generated()) {
                     set_speed(&mut a.clips, id, SPEEDS[i.min(SPEEDS.len() - 1)]);
+                    a.rippled = true;
                 }
             }
             changed(a);
@@ -991,6 +1005,7 @@ pub(super) fn check_value(a: &App, w: W) -> bool {
         W::Fill => a.sel_media_clip().is_some_and(|c| c.fill),
         W::Mute => a.sel_media_clip().is_some_and(|c| c.muted),
         W::MagnetCheck => a.s.magnetic,
+        W::AttachCheck => a.s.attach,
         W::SnapCheck => a.s.snap,
         W::RippleCheck => a.s.ripple,
         W::GpuCheck => a.s.gpu,
@@ -1025,6 +1040,7 @@ pub(super) fn toggle_check(a: &mut App, w: W) {
             changed(a);
         }
         W::MagnetCheck => toggle_magnet(a),
+        W::AttachCheck => a.s.attach = !a.s.attach,
         W::SnapCheck => a.s.snap = !a.s.snap,
         W::RippleCheck => a.s.ripple = !a.s.ripple,
         W::LinkedCheck => a.s.linked = !a.s.linked,
@@ -1151,6 +1167,7 @@ pub(super) fn restore(a: &mut App, s: Snapshot) {
     a.clips = s.clips;
     a.markers = s.markers;
     a.tracks = s.tracks;
+    a.settled = (a.clips.clone(), main_track(&a.tracks));
     for c in &a.clips {
         a.ids.0 = a.ids.0.max(c.id).max(c.link);
     }
@@ -1174,6 +1191,15 @@ pub(super) fn redo(a: &mut App) {
     }
 }
 
+/// Put the clips on other tracks back on their moment of the main track, if they should be
+/// and the main track isn't as it was after the last edit.
+pub(super) fn follow(a: &mut App, rippled: bool) -> bool {
+    match (main_track(&a.tracks), a.settled.1) {
+        (Some(main), Some(was)) if main == was && a.s.attach && (a.s.magnetic || rippled) => follow_main(&a.settled.0, &mut a.clips, main, &a.tracks, rippled),
+        _ => false,
+    }
+}
+
 /// After every edit: keep the main track packed (its sound follows), drop stale
 /// selection, keep the target tracks valid, update the preview.
 pub(super) fn changed(a: &mut App) {
@@ -1184,6 +1210,13 @@ pub(super) fn changed(a: &mut App) {
             follow_links(&mut a.clips, &moves);
         }
     }
+    let rippled = std::mem::take(&mut a.rippled);
+    if follow(a, rippled) {
+        if let Some(main) = main_track(&a.tracks) {
+            untangle(&mut a.clips, main, &mut a.tracks);
+        }
+    }
+    a.settled = (a.clips.clone(), main_track(&a.tracks));
     spare_tracks(a);
     let clips = &a.clips;
     a.sel.retain(|id| find(clips, *id).is_some());
@@ -1306,6 +1339,14 @@ pub(super) fn split_at_playhead(a: &mut App) {
     }
 }
 
+/// What's deleted along with the selection, see `attached`.
+fn attached_to_sel(a: &App, ripple: bool) -> Vec<u32> {
+    match main_track(&a.tracks) {
+        Some(main) if a.s.attach && (a.s.magnetic || ripple) && !track_locked(a, main) => attached(&a.clips, &a.sel, main, &a.tracks),
+        _ => Vec::new(),
+    }
+}
+
 pub(super) fn delete_sel(a: &mut App, ripple: bool) {
     if graph::delete(a) {
         return;
@@ -1318,14 +1359,17 @@ pub(super) fn delete_sel(a: &mut App, ripple: bool) {
         changed(a);
         return;
     }
-    let ids: Vec<u32> = a.sel.iter().copied().filter(|id| find(&a.clips, *id).is_some_and(|i| !track_locked(a, a.clips[i].track))).collect();
+    let mut ids: Vec<u32> = a.sel.iter().copied().filter(|id| find(&a.clips, *id).is_some_and(|i| !track_locked(a, a.clips[i].track))).collect();
+    let more = attached_to_sel(a, ripple);
+    ids.extend(&more);
     if ids.is_empty() {
         return;
     }
     checkpoint(a);
     a.sel.clear();
     delete(&mut a.clips, &ids, ripple);
-    a.msg = Some(t("msg_deleted").into());
+    a.rippled = ripple;
+    a.msg = Some(if more.is_empty() { t("msg_deleted").into() } else { t("msg_deleted_with").replace("{n}", &more.len().to_string()) });
     changed(a);
 }
 
@@ -1350,6 +1394,9 @@ pub(super) fn paste(a: &mut App) {
     let mut links: std::collections::HashMap<u32, u32> = Default::default();
     let mut new_sel = Vec::new();
     let mut moves = Vec::new();
+    // The main track's clips with their new ids, and (clip, the one it's on, how far in).
+    let mut put: Vec<(Clip, u32)> = Vec::new();
+    let mut with: Vec<(u32, u32, i64)> = Vec::new();
     for c in a.clipboard.clone() {
         if (!c.is_generated() && c.media >= a.media.len()) || c.track >= a.tracks.len() || track_locked(a, c.track) {
             continue;
@@ -1361,13 +1408,21 @@ pub(super) fn paste(a: &mut App) {
         }
         n.start = ph + (c.start - base);
         let id = n.id;
-        if a.s.magnetic && Some(n.track) == main {
+        let on_main = |m: &&Clip| a.s.magnetic && Some(m.track) == main;
+        if on_main(&&n) {
+            put.push((c.clone(), id));
             let at = clip_at(&a.clips, n.track, ph).map(|i| a.clips[i].end()).unwrap_or(ph);
             moves.push((id, at - n.start));
             n.start = at;
             a.clips.push(n);
             let m = reorder(&mut a.clips, id, at);
             moves.extend(m);
+        } else if c.link != 0 && a.clipboard.iter().filter(on_main).any(|m| m.link == c.link) {
+            // (goes where its video goes)
+            a.clips.push(n);
+        } else if let Some(m) = a.clipboard.iter().filter(on_main).find(|m| a.s.attach && m.contains(c.start)) {
+            with.push((id, m.id, c.start - m.start));
+            a.clips.push(n);
         } else {
             clear_range(&mut a.clips, n.track, n.start, n.end(), &[], &mut a.ids);
             a.clips.push(n);
@@ -1375,6 +1430,13 @@ pub(super) fn paste(a: &mut App) {
         new_sel.push(id);
     }
     follow_links(&mut a.clips, &moves);
+    // Sounds and titles that were copied with their video.
+    for (id, on, by) in with {
+        let video = put.iter().find(|p| p.0.id == on).and_then(|p| find(&a.clips, p.1));
+        if let (Some(v), Some(i)) = (video, find(&a.clips, id)) {
+            a.clips[i].start = a.clips[v].start + by;
+        }
+    }
     a.sel = new_sel;
     a.msg = Some(t("msg_pasted").into());
     changed(a);
@@ -1845,8 +1907,9 @@ pub(super) fn open_project_path(path: PathBuf) {
                 a.media_bin = p.media_bin;
                 a.tracks = p.tracks;
                 a.clips = p.clips;
+                a.settled = (a.clips.clone(), main_track(&a.tracks));
                 for c in &a.clips {
-                    a.ids.0 = a.ids.0.max(c.id);
+                    a.ids.0 = a.ids.0.max(c.id).max(c.link);
                 }
                 a.markers = p.markers;
                 a.project = Some(path);

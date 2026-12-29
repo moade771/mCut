@@ -11,6 +11,8 @@ pub struct Settings {
     pub theme: usize,
     pub language: usize,
     pub magnetic: bool,
+    /// Clips on other tracks move with the main track (`model::follow_main`).
+    pub attach: bool,
     pub snap: bool,
     pub ripple: bool,
     /// Clicking a clip also selects the clips linked to it.
@@ -84,6 +86,7 @@ impl Default for Settings {
             theme: 0,
             language: crate::i18n::system_lang(),
             magnetic: true,
+            attach: true,
             snap: true,
             ripple: false,
             linked: true,
@@ -142,6 +145,7 @@ impl Settings {
                 "theme" => s.theme = n,
                 "language" => s.language = n,
                 "magnetic" => s.magnetic = b,
+                "attach" => s.attach = b,
                 "snap" => s.snap = b,
                 "ripple" => s.ripple = b,
                 "linked" => s.linked = b,
@@ -193,6 +197,7 @@ impl Settings {
             ("theme", self.theme.to_string()),
             ("language", self.language.to_string()),
             ("magnetic", b(self.magnetic).into()),
+            ("attach", b(self.attach).into()),
             ("snap", b(self.snap).into()),
             ("ripple", b(self.ripple).into()),
             ("linked", b(self.linked).into()),

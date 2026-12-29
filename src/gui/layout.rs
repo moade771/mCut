@@ -297,7 +297,7 @@ pub(super) fn media_rows(a: &App) -> usize {
 pub(super) fn modal_rect(a: &App, m: Modal) -> R {
     let (w, h) = match m {
         Modal::Export => (480.0, 324.0),
-        Modal::Prefs => (600.0, 480.0),
+        Modal::Prefs => (600.0, 514.0),
         Modal::Keys => (660.0, 600.0f32.min(a.lay.h - 40.0)),
         Modal::About => (420.0, 210.0),
         Modal::Start => (780.0, 500.0f32.min(a.lay.h - 40.0)),
@@ -313,6 +313,7 @@ pub(super) fn pref_rows(a: &App) -> Vec<(&'static str, W, Kind)> {
     match a.pref_tab {
         1 => vec![
             ("c_magnet", W::MagnetCheck, Kind::Check),
+            ("c_attach", W::AttachCheck, Kind::Check),
             ("c_snap", W::SnapCheck, Kind::Check),
             ("c_ripple", W::RippleCheck, Kind::Check),
             ("c_linked_sel", W::LinkedCheck, Kind::Check),
