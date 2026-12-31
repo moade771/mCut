@@ -48,8 +48,11 @@ BEGIN
 END
 "#,
         icon = esc(&assets.join("mcut.ico")),
-        manifest = esc(&assets.join("mcut.manifest")),
+        manifest = esc(&out.join("mcut.manifest")),
     );
+    // (the manifest has the same version)
+    let manifest = std::fs::read_to_string(assets.join("mcut.manifest")).unwrap().replace("{VERSION}", &commas.replace(',', "."));
+    std::fs::write(out.join("mcut.manifest"), manifest).unwrap();
     let rc_path = out.join("mcut.rc");
     let res_path = out.join("mcut.res");
     std::fs::write(&rc_path, rc).unwrap();

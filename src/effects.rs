@@ -228,9 +228,10 @@ impl Param {
     pub fn toggle_key(&mut self, s: i64, tol: i64) {
         match self.key_near(s, tol) {
             Some(i) => {
-                self.keys.remove(i);
+                let k = self.keys.remove(i);
                 if self.keys.is_empty() {
                     // Removing the last keyframe keeps its value.
+                    self.v = k.v;
                 }
             }
             None => {

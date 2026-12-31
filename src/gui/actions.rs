@@ -9,7 +9,7 @@ use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use super::*;
 use crate::i18n::LANG_NAMES;
@@ -70,6 +70,8 @@ pub(super) enum Command {
     UiSmaller,
     Keys,
     About,
+    CheckUpdate,
+    GetEffects,
     AddVTrack,
     AddATrack,
     DeleteTrack,
@@ -218,7 +220,7 @@ pub(super) const MENUS: [(&str, &[MenuEntry]); 7] = [
             MenuEntry("mi_reset_layout", "", Some(C::ResetLayout)),
         ],
     ),
-    ("m_help", &[MenuEntry("mi_keys", "F1", Some(C::Keys)), SEP, MenuEntry("mi_about", "", Some(C::About))]),
+    ("m_help", &[MenuEntry("mi_keys", "F1", Some(C::Keys)), MenuEntry("mi_get_fx", "", Some(C::GetEffects)), SEP, MenuEntry("mi_check_update", "", Some(C::CheckUpdate)), MenuEntry("mi_about", "", Some(C::About))]),
 ];
 
 /// Tick shown next to a menu row (None = not a toggle).
@@ -306,6 +308,13 @@ pub(super) fn exec(a: &mut App, c: Command) {
         C::Export => open_modal(a, Modal::Export),
         C::Keys => open_modal(a, Modal::Keys),
         C::About => open_modal(a, Modal::About),
+        C::CheckUpdate => {
+            if !matches!(update::state(), update::State::Available(_)) {
+                update::check(false);
+            }
+            open_modal(a, Modal::Update);
+        }
+        C::GetEffects => open_page(update::EFFECTS_PAGE),
         C::Split => split_at_playhead(a),
         C::AddTitle => add_text(a, None),
         C::Mute => toggle_check(a, W::Mute),
@@ -549,6 +558,8 @@ pub(super) enum Deferred {
     Template(usize),
     /// The colour picker for an Effect Controls swatch.
     PickColor(u16),
+    /// Close, and start the version that was just installed.
+    Restart,
 }
 
 pub(super) fn run_deferred(hwnd: HWND, d: Option<Deferred>) {
@@ -603,6 +614,7 @@ pub(super) fn run_deferred(hwnd: HWND, d: Option<Deferred>) {
                 with_app(|a| fxpanel::set_color(a, i, col));
             }
         }
+        Some(Deferred::Restart) => restart(hwnd),
         Some(Deferred::OpenPath(p)) => {
             if with_app(|a| !a.clips.is_empty()).unwrap_or(false) && !confirm(hwnd, t("confirm_new")) {
                 return;
@@ -610,6 +622,31 @@ pub(super) fn run_deferred(hwnd: HWND, d: Option<Deferred>) {
             open_project_path(p);
         }
         None => {}
+    }
+}
+
+/// Open a web page in the browser.
+pub(super) fn open_page(url: &str) {
+    unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// Save the project, then close and start the updated mCut with it.
+fn restart(hwnd: HWND) {
+    let unsaved = || with_app(|a| !a.clips.is_empty() && (a.project.is_none() || a.edits != a.saved_edits)).unwrap_or(false);
+    if unsaved() {
+        do_save(hwnd, false);
+        if unsaved() && !confirm(hwnd, t("upd_unsaved")) {
+            return;
+        }
+    }
+    with_app(|a| {
+        a.modal = None;
+        a.restart = true;
+    });
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -688,6 +725,14 @@ pub(super) fn click(hwnd: HWND, w: W, kind: Kind) {
                 ];
                 return Some(Deferred::Popup(entries, r.x, r.y - 7.0 * 24.0 - 2.0 * 9.0 - 8.0));
             }
+            W::Update => open_modal(a, Modal::Update),
+            W::UpdPage => open_page(update::RELEASES_PAGE),
+            W::UpdGo => match update::state() {
+                update::State::Available(_) => update::install(),
+                update::State::Ready(_) => return Some(Deferred::Restart),
+                _ => update::check(false),
+            },
+            W::FxOnline => open_page(update::EFFECTS_PAGE),
             W::StartNew => open_seq_dialog(a, Modal::NewProject),
             W::StartOpen => {
                 a.modal = None;
@@ -847,6 +892,8 @@ pub(super) fn hint_text(a: &App, w: W) -> Option<String> {
         W::GpuCheck => "h_gpu",
         W::ProxyMode | W::ProxyCheck => "h_proxy",
         W::AutoResCheck => "h_auto_res",
+        W::UpdCheck => "h_upd_check",
+        W::FxOnline => "h_fx_online",
         W::StepBack | W::StepFwd => "h_step",
         W::GoStart | W::GoEnd => "h_ends",
         W::PreviewRes => "h_res",
@@ -1011,6 +1058,7 @@ pub(super) fn check_value(a: &App, w: W) -> bool {
         W::GpuCheck => a.s.gpu,
         W::ProxyCheck => a.s.use_proxies,
         W::AutoResCheck => a.s.auto_res,
+        W::UpdCheck => a.s.check_updates,
         W::LinkedCheck => a.s.linked,
         W::LoopCheck => a.s.loop_play,
         W::FollowCheck => a.s.follow,
@@ -1046,6 +1094,7 @@ pub(super) fn toggle_check(a: &mut App, w: W) {
         W::LinkedCheck => a.s.linked = !a.s.linked,
         W::LoopCheck => a.s.loop_play = !a.s.loop_play,
         W::FollowCheck => a.s.follow = !a.s.follow,
+        W::UpdCheck => a.s.check_updates = !a.s.check_updates,
         W::ProxyCheck => {
             a.s.use_proxies = !a.s.use_proxies;
             crate::proxy::set_use(a.s.use_proxies);
@@ -1323,20 +1372,36 @@ pub(super) fn split_at_playhead(a: &mut App) {
         return;
     }
     checkpoint(a);
-    let mut done: Vec<u32> = Vec::new();
+    let mut done: Vec<(u32, u32)> = Vec::new();
     for id in targets {
-        if done.contains(&id) {
+        if done.iter().any(|d| d.0 == id) {
             continue;
         }
-        let split_ids = if a.s.linked { split_group(&mut a.clips, id, ph, &mut a.ids) } else { split(&mut a.clips, id, ph, &mut a.ids).map(|_| vec![id]).unwrap_or_default() };
-        done.extend(split_ids);
+        done.extend(split_clip(a, id, ph, a.s.linked));
     }
+    after_split(a, &done);
+}
+
+/// Split clip `id` at `at`, with what's linked to it if `linked`: (left, right) ids.
+pub(super) fn split_clip(a: &mut App, id: u32, at: i64, linked: bool) -> Vec<(u32, u32)> {
+    if linked { split_group(&mut a.clips, id, at, &mut a.ids) } else { split(&mut a.clips, id, at, &mut a.ids).map(|r| (id, r)).into_iter().collect() }
+}
+
+/// After a split (`checkpoint` was called before it): a clip that was selected leaves its
+/// selection to the right-hand piece, the one at the playhead that's worked on next.
+pub(super) fn after_split(a: &mut App, done: &[(u32, u32)]) {
     if done.is_empty() {
         a.undo.pop();
-    } else {
-        a.msg = Some(t("msg_split").into());
-        changed(a);
+        return;
     }
+    let right = |id: u32| done.iter().find(|d| d.0 == id).map_or(id, |d| d.1);
+    for s in &mut a.sel {
+        *s = right(*s);
+    }
+    a.graph_clip = a.graph_clip.map(right);
+    a.msg = Some(t("msg_split").into());
+    sync_edit(a);
+    changed(a);
 }
 
 /// What's deleted along with the selection, see `attached`.

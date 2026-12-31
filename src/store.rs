@@ -66,6 +66,8 @@ pub struct Settings {
     pub use_proxies: bool,
     /// Lower the playback resolution by itself when the PC can't keep up.
     pub auto_res: bool,
+    /// Ask GitHub for a newer mCut when it starts.
+    pub check_updates: bool,
     /// Favourite effects and transitions (names), in the order they were added.
     pub fav: Vec<String>,
     /// Effects-panel folders opened or closed by hand (the rest show their default:
@@ -120,6 +122,7 @@ impl Default for Settings {
             proxy_mode: 1,
             use_proxies: true,
             auto_res: true,
+            check_updates: true,
             fav: Vec::new(),
             lib_fold: Vec::new(),
         }
@@ -179,6 +182,7 @@ impl Settings {
                 "proxy_mode" => s.proxy_mode = n.min(3),
                 "use_proxies" => s.use_proxies = b,
                 "auto_res" => s.auto_res = b,
+                "check_updates" => s.check_updates = b,
                 "fav" if !v.is_empty() && !s.fav.iter().any(|f| f == v) => s.fav.push(v.to_string()),
                 "fold" if !v.is_empty() && !s.lib_fold.iter().any(|f| f == v) => s.lib_fold.push(v.to_string()),
                 _ => {}
@@ -230,6 +234,7 @@ impl Settings {
             ("proxy_mode", self.proxy_mode.to_string()),
             ("use_proxies", b(self.use_proxies).into()),
             ("auto_res", b(self.auto_res).into()),
+            ("check_updates", b(self.check_updates).into()),
         ];
         let mut text: String = lines.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect();
         for r in &self.recent {

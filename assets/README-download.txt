@@ -16,6 +16,13 @@ Help > Keyboard Shortcuts lists every shortcut, and you can change them there.
 Edit > Preferences (Ctrl+,) has the settings: auto-save, default lengths, playback...
 
 
+Updates
+-------
+When mCut starts it asks GitHub whether there's a newer version. If there is, a button at
+the top right downloads and installs it. Edit > Preferences turns that off, and Help >
+Check for Updates looks right away. Nothing about you or your projects is sent.
+
+
 What you need
 -------------
 - Windows 10 or 11, 64-bit.
@@ -42,7 +49,8 @@ Your own effects
 ----------------
 Effects tab > folder button opens the effects folder. Every .hlsl file there is an effect
 or transition, reloaded as soon as you save it. README.txt in that folder explains the
-format.
+format. The button under the list opens https://mcut.idiken.com/effects, where people share
+theirs.
 
 
 If something goes wrong

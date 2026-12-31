@@ -5,6 +5,7 @@
 //! effect with its parameters. Numeric parameters have a stopwatch (animate), keyframe
 //! buttons (previous, add / remove, next; right-click the diamond for interpolation)
 //! and a slider; while animated, moving the slider sets a keyframe at the playhead.
+//! A section's title has the same buttons for all its parameters at once.
 //! When a transition is selected on the timeline it shows the transition instead.
 //!
 //! The library lists the effects and transitions (built-in and from the effects folder).
@@ -23,6 +24,8 @@ pub(super) const ROW_H: f32 = 30.0;
 /// The (multi-line) text box row.
 pub(super) const TEXT_BOX_H: f32 = 92.0;
 pub(super) const LIB_ROW_H: f32 = 22.0;
+/// The link to more effects, under the library.
+const ONLINE_H: f32 = 32.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum PRef {
@@ -362,8 +365,20 @@ fn placed(a: &App) -> Vec<(usize, f32, ERow)> {
 /// The widgets of the panel (added to the main window's list).
 pub(super) fn items(a: &App, v: &mut Vec<Item>) {
     let g = geo(a);
+    let all = rows(a);
     for (i, y, row) in placed(a) {
+        let sec = matches!(row, ERow::Head { .. }) && section(&all, i).len() > 1;
         let i = i as u16;
+        if let ERow::Head { fx, .. } = &row {
+            // (an effect has its own buttons there: just the diamond, left of them)
+            if sec && fx.is_some() {
+                v.push(it(W::SecKey(i), R::new(g.right - 80.0, y + 4.0, 16.0, 18.0), Kind::Mini, ""));
+            } else if sec {
+                v.push(it(W::SecPrev(i), R::new(g.right - 48.0, y + 4.0, 15.0, 18.0), Kind::Mini, ""));
+                v.push(it(W::SecKey(i), R::new(g.right - 32.0, y + 4.0, 16.0, 18.0), Kind::Mini, ""));
+                v.push(it(W::SecNext(i), R::new(g.right - 15.0, y + 4.0, 15.0, 18.0), Kind::Mini, ""));
+            }
+        }
         match row {
             ERow::Head { fx: Some(fi), .. } => {
                 let fi = fi as u16;
@@ -450,8 +465,8 @@ pub(super) fn draw(a: &mut App, cv: &mut Canvas) {
                 let bar = R::new(r.x + 4.0, y + 2.0, r.w - 8.0, HEAD_H - 4.0);
                 cv.fill(&ui::rrect(bar.x, bar.y, bar.w, bar.h, 3.0), &solid(rgba(128, 140, 160, if th.dark { 34 } else { 46 })));
                 let (x, w) = match fx {
-                    Some(_) => (g.lx + 24.0, g.right - 62.0 - g.lx - 24.0),
-                    None => (g.lx + 4.0, g.right - g.lx - 4.0),
+                    Some(_) => (g.lx + 24.0, g.right - 84.0 - g.lx - 24.0),
+                    None => (g.lx + 4.0, g.right - 52.0 - g.lx - 4.0),
                 };
                 let col = if fx.is_some_and(|fi| !fx_on(fi)) { th.dim } else { th.head };
                 cv.text(R::new(x, y, w, HEAD_H), label, col, Font::Bold, Align::Left, false);
@@ -483,6 +498,49 @@ pub(super) fn draw(a: &mut App, cv: &mut Canvas) {
 
 fn row_at(a: &App, i: u16) -> Option<ERow> {
     rows(a).into_iter().nth(i as usize)
+}
+
+/// The parameters that can have keyframes in the section whose title is row `i`.
+fn section(rows: &[ERow], i: usize) -> Vec<PRef> {
+    rows.iter()
+        .skip(i + 1)
+        .take_while(|r| !matches!(r, ERow::Head { .. }))
+        .filter_map(|r| match r {
+            ERow::Num { r, key: true, .. } => Some(*r),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Is there a keyframe of `r` at the playhead?
+fn key_here(a: &App, r: PRef) -> bool {
+    let Some(c) = clip_for(a, r).map(|k| &a.clips[k]) else { return false };
+    let (s, tol) = key_now(a, c, r);
+    param(c, r).is_some_and(|p| p.key_near(s, tol).is_some())
+}
+
+/// A keyframe at the playhead for each of `list` that has none there; when they all
+/// have one, remove them.
+fn toggle_keys(a: &mut App, list: &[PRef]) {
+    let list: Vec<(PRef, usize)> = list.iter().filter_map(|r| Some((*r, clip_for(a, *r)?))).collect();
+    if list.iter().any(|(_, ci)| !playhead_in(a, &a.clips[*ci])) {
+        say(a, "msg_playhead_clip");
+        return;
+    }
+    if list.is_empty() {
+        return;
+    }
+    let remove = list.iter().all(|(r, _)| key_here(a, *r));
+    checkpoint(a);
+    for (r, ci) in list {
+        if key_here(a, r) == remove {
+            let (s, tol) = key_now(a, &a.clips[ci], r);
+            if let Some(p) = param_mut(&mut a.clips[ci], r) {
+                p.toggle_key(s, tol);
+            }
+        }
+    }
+    changed(a);
 }
 
 fn pref_of(a: &App, i: u16) -> Option<PRef> {
@@ -1014,6 +1072,31 @@ pub(super) fn click(a: &mut App, w: W) -> bool {
                 seek(a, tm);
             }
         }
+        W::SecKey(i) => {
+            let all = rows(a);
+            let list = if super::keys().1 {
+                // Shift: the whole clip (not its speed: that would start a time remap).
+                (0..all.len()).filter(|k| matches!(all[*k], ERow::Head { .. })).flat_map(|k| section(&all, k)).filter(|r| *r != PRef::Remap).collect()
+            } else {
+                section(&all, i as usize)
+            };
+            toggle_keys(a, &list);
+        }
+        W::SecPrev(i) | W::SecNext(i) => {
+            // The nearest keyframe of any of them.
+            let back = matches!(w, W::SecPrev(_));
+            let times = section(&rows(a), i as usize).into_iter().filter_map(|r| {
+                let c = &a.clips[clip_for(a, r)?];
+                let (s, tol) = key_now(a, c, r);
+                let k = param(c, r).and_then(|p| if back { p.prev_key(s, tol) } else { p.next_key(s, tol) })?;
+                Some(key_time_on_timeline(c, r, k).clamp(c.start, c.end() - 1))
+            });
+            let to = if back { times.max() } else { times.min() };
+            if let Some(tm) = to {
+                stop(a);
+                seek(a, tm);
+            }
+        }
         W::FxOn(fi) | W::FxUp(fi) | W::FxDown(fi) | W::FxDel(fi) => {
             let fi = fi as usize;
             let n = a.clips[ci].fx.len();
@@ -1077,8 +1160,9 @@ pub(super) fn hint(w: W) -> Option<&'static str> {
         W::PNum(_) => "h_scrub",
         W::PWatch(_) => "h_watch",
         W::PKey(_) => "h_key",
-        W::PPrev(_) => "h_prev_key",
-        W::PNext(_) => "h_next_key",
+        W::SecKey(_) => "h_sec_key",
+        W::PPrev(_) | W::SecPrev(_) => "h_prev_key",
+        W::PNext(_) | W::SecNext(_) => "h_next_key",
         W::FxOn(_) => "h_fx_on",
         W::FxUp(_) => "h_fx_up",
         W::FxDown(_) => "h_fx_down",
@@ -1144,12 +1228,15 @@ pub(super) fn draw_mini(a: &App, cv: &mut Canvas, w: W, r: R, hover: bool) {
                 cv.fill(&PathBuilder::from_circle(cx, cy + 1.0, 2.0), &solid(col));
             }
         }
-        W::PKey(i) => {
-            let at = row_clip(i).zip(p(i)).zip(pref_of(a, i)).is_some_and(|((c, pr), r)| {
-                let (s, tol) = key_now(a, c, r);
-                pr.key_near(s, tol).is_some()
-            });
-            let anim = p(i).is_some_and(|p| p.animated());
+        W::PKey(_) | W::SecKey(_) => {
+            let (at, anim) = if let W::SecKey(i) = w {
+                let list = section(&rows(a), i as usize);
+                let has = |r: &PRef| clip_for(a, *r).and_then(|k| param(&a.clips[k], *r)).is_some_and(|p| p.animated());
+                (!list.is_empty() && list.iter().all(|r| key_here(a, *r)), list.iter().any(has))
+            } else {
+                let W::PKey(i) = w else { return };
+                (pref_of(a, i).is_some_and(|r| key_here(a, r)), p(i).is_some_and(|p| p.animated()))
+            };
             let mut pb = PathBuilder::new();
             pb.move_to(cx, cy - 5.0);
             pb.line_to(cx + 5.0, cy);
@@ -1163,15 +1250,15 @@ pub(super) fn draw_mini(a: &App, cv: &mut Canvas, w: W, r: R, hover: bool) {
                 cv.stroke(&path, &solid(if anim { fg } else { rgba(150, 150, 160, 140) }), 1.2);
             }
         }
-        W::PPrev(_) | W::PNext(_) | W::FxUp(_) | W::FxDown(_) => {
+        W::PPrev(_) | W::PNext(_) | W::SecPrev(_) | W::SecNext(_) | W::FxUp(_) | W::FxDown(_) => {
             let mut pb = PathBuilder::new();
             match w {
-                W::PPrev(_) => {
+                W::PPrev(_) | W::SecPrev(_) => {
                     pb.move_to(cx + 2.5, cy - 4.0);
                     pb.line_to(cx - 2.5, cy);
                     pb.line_to(cx + 2.5, cy + 4.0);
                 }
-                W::PNext(_) => {
+                W::PNext(_) | W::SecNext(_) => {
                     pb.move_to(cx - 2.5, cy - 4.0);
                     pb.line_to(cx + 2.5, cy);
                     pb.line_to(cx - 2.5, cy + 4.0);
@@ -1331,13 +1418,14 @@ pub(super) fn lib_top(a: &App) -> f32 {
 
 pub(super) fn lib_visible(a: &App) -> usize {
     let l = effects_rect(a);
-    (((l.y + l.h - 6.0) - lib_top(a)) / LIB_ROW_H).floor().max(1.0) as usize
+    (((l.y + l.h - 6.0 - ONLINE_H) - lib_top(a)) / LIB_ROW_H).floor().max(1.0) as usize
 }
 
 pub(super) fn lib_items(a: &App, v: &mut Vec<Item>) {
     let l = effects_rect(a);
     // Search box, and the effects folder as a small button beside it.
     v.push(it(W::FxSearch, R::new(l.x + 8.0, l.y + 32.0, (l.w - 16.0 - 32.0).max(40.0), 26.0), Kind::Field, ""));
+    v.push(it(W::FxOnline, R::new(l.x + 8.0, l.y + l.h - ONLINE_H, l.w - 16.0, ONLINE_H - 6.0), Kind::Button, t("b_fx_online")));
     v.push(it(W::FxFolder, R::new(l.x + l.w - 8.0 - 28.0, l.y + 32.0, 28.0, 26.0), Kind::Mini, ""));
     let rows = lib_rows(a);
     for k in 0..lib_visible(a) {

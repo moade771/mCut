@@ -54,6 +54,7 @@ use crate::media;
 use crate::model::*;
 use crate::store::Settings;
 use crate::ui::{self, Fonts, R, Surface, th};
+use crate::update;
 
 use actions::*;
 use layout::{Dock, Layout, Pane};
@@ -79,6 +80,8 @@ const MEDIA_SOUND: isize = 2;
 const WM_PROXY_UPDATE: u32 = WM_APP + 31;
 /// The picture at the start of a timeline clip was read.
 const WM_HEAD_READY: u32 = WM_APP + 32;
+/// Looking for / getting an update made progress.
+const WM_UPDATE_STATE: u32 = WM_APP + 33;
 const ID_TEXT_EDIT: i32 = 101;
 /// The multi-line box for a text clip's words.
 const ID_TEXT_BOX: i32 = 102;
@@ -193,6 +196,10 @@ enum W {
     PPrev(u16),
     PKey(u16),
     PNext(u16),
+    /// The same for a whole section (the row of its title).
+    SecPrev(u16),
+    SecKey(u16),
+    SecNext(u16),
     PCheck(u16),
     /// Colour swatch of an Effect Controls row.
     PColor(u16),
@@ -210,6 +217,13 @@ enum W {
     FxFolder,
     /// The Effects panel's search box.
     FxSearch,
+    /// More effects on the website.
+    FxOnline,
+    // updates: the button that says there's one, and what the dialog offers
+    Update,
+    UpdGo,
+    UpdPage,
+    UpdCheck,
     // start window and sequence settings
     StartNew,
     StartOpen,
@@ -327,6 +341,7 @@ enum Modal {
     Prefs,
     Keys,
     About,
+    Update,
     /// The start window (new / open / recent projects).
     Start,
     NewProject,
@@ -551,6 +566,8 @@ struct App {
     ctx_preset: Option<String>,
     /// The effect a library right-click menu is about (Add to / Remove from Favorites).
     ctx_fav: Option<String>,
+    /// Start the new version when this one has closed.
+    restart: bool,
     // export
     export: Option<Arc<export::State>>,
     // native text box for titles
@@ -1301,6 +1318,7 @@ pub fn run() -> Result<()> {
             pending_at: (0, None),
             ctx_preset: None,
             ctx_fav: None,
+            restart: false,
             export: None,
             edit,
             edit_brush: HBRUSH::default(),
@@ -1347,6 +1365,16 @@ pub fn run() -> Result<()> {
                     let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_PROXY_UPDATE, WPARAM(0), LPARAM(0));
                 }
             }));
+        }
+        {
+            let hw = hwnd.0 as isize;
+            crate::update::set_notify(Box::new(move || {
+                let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_UPDATE_STATE, WPARAM(0), LPARAM(0));
+            }));
+            crate::update::clean_up();
+            if app.s.check_updates {
+                crate::update::check(true);
+            }
         }
         APP.with(|a| *a.borrow_mut() = Some(app));
 
@@ -1413,8 +1441,12 @@ pub fn run() -> Result<()> {
         }
         // Stop the worker threads before Media Foundation shuts down.
         let app = APP.with(|a| a.borrow_mut().take());
+        let again = app.as_ref().filter(|a| a.restart).map(|a| a.project.clone());
         drop(app);
         let _ = MFShutdown();
+        if let Some(project) = again {
+            crate::update::start_again(project);
+        }
     }
     Ok(())
 }
@@ -2003,6 +2035,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_app(|a| invalidate_parts(a, false, true));
             LRESULT(0)
         }
+        WM_UPDATE_STATE => {
+            with_app(invalidate);
+            LRESULT(0)
+        }
         WM_PROXY_UPDATE => {
             with_app(|a| {
                 a.proxy_posted.store(false, Ordering::Release);
@@ -2151,6 +2187,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CLOSE => {
             let exporting = with_app(|a| a.export.is_some()).unwrap_or(false);
             if exporting && !confirm(hwnd, t("confirm_quit")) {
+                with_app(|a| a.restart = false);
                 return LRESULT(0);
             }
             with_app(|a| {

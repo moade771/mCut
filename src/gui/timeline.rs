@@ -240,7 +240,15 @@ fn draw_clip(a: &mut App, cv: &mut Canvas, c: &Clip, row: R, ghost: bool, missin
     let r = R::new(vx0, row.y + 2.0, vx1 - vx0, row.h - 4.0);
     let (top, bot) = clip_colors(a, c);
     let shape = ui::rrect(r.x, r.y, r.w, r.h, 4.0);
-    cv.fill(&shape, &ui::paint(vgrad(r.y, r.y + r.h, &[(0.0, top), (1.0, bot)])));
+    let flat = ui::th().flat;
+    if flat {
+        // Modern themes: one plain colour, between the two of the glossy ones.
+        let mid = |a: f32, b: f32| (a + b) / 2.0;
+        let col = tiny_skia::Color::from_rgba(mid(top.red(), bot.red()), mid(top.green(), bot.green()), mid(top.blue(), bot.blue()), 1.0).unwrap_or(top);
+        cv.fill(&shape, &solid(col));
+    } else {
+        cv.fill(&shape, &ui::paint(vgrad(r.y, r.y + r.h, &[(0.0, top), (1.0, bot)])));
+    }
     let m = a.media.get(c.media).cloned();
     let audio = kind_of(a, c.track) == TrackKind::Audio;
     if audio {
@@ -260,7 +268,9 @@ fn draw_clip(a: &mut App, cv: &mut Canvas, c: &Clip, row: R, ghost: bool, missin
             }
         }
     }
-    cv.fill(&ui::rrect(r.x + 1.0, r.y + 1.0, r.w - 2.0, (r.h * 0.4).min(14.0), 3.0), &solid(rgba(255, 255, 255, 34)));
+    if !flat {
+        cv.fill(&ui::rrect(r.x + 1.0, r.y + 1.0, r.w - 2.0, (r.h * 0.4).min(14.0), 3.0), &solid(rgba(255, 255, 255, 34)));
+    }
     let fade_tri = |cv: &mut Canvas, from: f32, to: f32| {
         let mut pb = PathBuilder::new();
         pb.move_to(from, r.y + 1.0);
@@ -605,7 +615,11 @@ pub(super) fn draw(a: &mut App, cv: &mut Canvas) {
     cv.set_clip(None);
     // ruler
     let ruler = a.lay.ruler;
-    cv.rect(ruler, &ui::paint(vgrad(ruler.y, ruler.y + ruler.h, &[(0.0, rgba(255, 255, 255, if th.dark { 26 } else { 160 })), (1.0, rgba(0, 0, 0, 30))])));
+    if th.flat {
+        cv.rect(ruler, &solid(if th.dark { rgba(255, 255, 255, 8) } else { rgba(0, 0, 0, 10) }));
+    } else {
+        cv.rect(ruler, &ui::paint(vgrad(ruler.y, ruler.y + ruler.h, &[(0.0, rgba(255, 255, 255, if th.dark { 26 } else { 160 })), (1.0, rgba(0, 0, 0, 30))])));
+    }
     if let Some((i, o)) = a.export_range().or(a.mark_in.map(|i| (i, i)).filter(|_| a.mark_out.is_none())) {
         let (x0, x1) = (a.t_to_x(i).max(a.lay.lane_x), a.t_to_x(o).min(a.lay.lane_x + a.lay.lane_w));
         if x1 > x0 {
@@ -761,8 +775,19 @@ fn draw_meters(a: &mut App, cv: &mut Canvas) {
         let y = meter_y(m, a.meter[ch]);
         if bottom - y > 0.5 {
             let top = m.y + 14.0;
-            let grad = vgrad(top, bottom, &[(0.0, rgb(240, 70, 60)), (0.12, rgb(240, 200, 60)), (0.3, rgb(90, 210, 110)), (1.0, rgb(40, 150, 80))]);
-            cv.rect(R::new(x, y, bw, bottom - y), &ui::paint(grad));
+            if ui::th().flat {
+                // Green, then yellow, then red: plain bands.
+                let h = bottom - top;
+                for (from, to, col) in [(0.0, 0.08, rgb(232, 72, 62)), (0.08, 0.24, rgb(226, 190, 70)), (0.24, 1.0, rgb(62, 172, 96))] {
+                    let (y0, y1) = ((top + h * from).max(y), top + h * to);
+                    if y1 > y0 {
+                        cv.rect(R::new(x, y0, bw, y1 - y0), &solid(col));
+                    }
+                }
+            } else {
+                let grad = vgrad(top, bottom, &[(0.0, rgb(240, 70, 60)), (0.12, rgb(240, 200, 60)), (0.3, rgb(90, 210, 110)), (1.0, rgb(40, 150, 80))]);
+                cv.rect(R::new(x, y, bw, bottom - y), &ui::paint(grad));
+            }
         }
         if a.meter_peak[ch] > 1e-4 {
             let py = meter_y(m, a.meter_peak[ch]);
@@ -1047,13 +1072,8 @@ pub(super) fn down(a: &mut App, x: f32, y: f32, ctrl: bool) {
     if a.tool == Tool::Razor {
         let st = snap_t(a, tm, &[]);
         checkpoint(a);
-        let done = if a.s.linked && !alt { split_group(&mut a.clips, id, st, &mut a.ids) } else { split(&mut a.clips, id, st, &mut a.ids).into_iter().collect() };
-        if done.is_empty() {
-            a.undo.pop();
-        } else {
-            a.msg = Some(t("msg_split").into());
-            changed(a);
-        }
+        let done = split_clip(a, id, st, a.s.linked && !alt);
+        after_split(a, &done);
         return;
     }
     select_clip(a, id, ctrl, alt);

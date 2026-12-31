@@ -800,6 +800,33 @@ fn restore_region(cv: &mut Canvas, r: R, src: &[u8]) -> bool {
 
 // ------------------------------------------------------------------ dialogs
 
+fn draw_update(cv: &mut Canvas, d: R) {
+    use crate::update::{State, VERSION, state};
+    let th = th();
+    let st = state();
+    let v = match &st {
+        State::Available(r) | State::Downloading(r, _) => r.version.clone(),
+        State::Ready(v) => v.clone(),
+        _ => VERSION.to_string(),
+    };
+    let (head, body) = match &st {
+        State::Idle | State::Checking => (t("upd_checking").to_string(), String::new()),
+        State::Newest => (t("upd_newest").to_string(), format!("mCut {VERSION}")),
+        State::Available(r) => (t("upd_available").replace("{v}", &v), if r.notes.is_empty() { t("upd_from").replace("{v}", VERSION) } else { r.notes.clone() }),
+        State::Downloading(..) => (t("upd_downloading").replace("{v}", &v), t("upd_go_on").to_string()),
+        State::Ready(_) => (t("upd_ready").replace("{v}", &v), t("upd_ready_text").to_string()),
+        State::Failed(e) => (t("upd_failed").to_string(), format!("{e}\n\n{}", t("upd_failed_text"))),
+    };
+    cv.text(R::new(d.x + 18.0, d.y + 42.0, d.w - 36.0, 28.0), head, th.head, Font::Title, Align::Left, false);
+    cv.text_wrap(R::new(d.x + 18.0, d.y + 78.0, d.w - 36.0, d.h - 78.0 - 64.0), body, th.text, Font::Normal);
+    if let State::Downloading(_, pct) = st {
+        let r = R::new(d.x + 18.0, d.y + d.h - 48.0, d.w - 36.0, 26.0);
+        cv.field(r, false);
+        cv.rect(R::new(r.x + 1.0, r.y + 1.0, (r.w - 2.0) * pct as f32 / 100.0, r.h - 2.0), &solid(rgb(45, 116, 218)));
+        cv.text(r, format!("{pct}%"), 0xFFFFFF, Font::Bold, Align::Center, true);
+    }
+}
+
 fn draw_modal(a: &mut App, cv: &mut Canvas, m: Modal) {
     let th = th();
     cv.rect(R::new(0.0, 0.0, a.lay.w, a.lay.h), &solid(rgba(0, 0, 0, 130)));
@@ -814,6 +841,7 @@ fn draw_modal(a: &mut App, cv: &mut Canvas, m: Modal) {
         Modal::Prefs => "dlg_prefs",
         Modal::Keys => "dlg_keys",
         Modal::About => "dlg_about",
+        Modal::Update => "dlg_update",
         Modal::Start => "dlg_start",
         Modal::NewProject => "dlg_new_project",
         Modal::SeqSettings => "dlg_seq_settings",
@@ -905,11 +933,15 @@ fn draw_modal(a: &mut App, cv: &mut Canvas, m: Modal) {
                 cv.text_wrap(R::new(d.x + 18.0, d.y + d.h - 50.0, d.w - 200.0, 40.0), t("seq_hint"), th.dim, Font::Small);
             }
         }
+        Modal::Update => {}
         Modal::About => {
             cv.icon(&a.ic.play, d.x + 22.0, d.y + 48.0);
             cv.text(R::new(d.x + 48.0, d.y + 40.0, d.w - 60.0, 30.0), format!("mCut {}", env!("CARGO_PKG_VERSION")), th.head, Font::Title, Align::Left, false);
             cv.text_wrap(R::new(d.x + 22.0, d.y + 84.0, d.w - 44.0, d.h - 100.0), t("about_text"), th.text, Font::Normal);
         }
+    }
+    if m == Modal::Update {
+        draw_update(cv, d);
     }
     for i in layout::modal_items(a, m) {
         draw_item(a, cv, &i);

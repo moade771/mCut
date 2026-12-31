@@ -300,6 +300,7 @@ pub(super) fn modal_rect(a: &App, m: Modal) -> R {
         Modal::Prefs => (600.0, 514.0),
         Modal::Keys => (660.0, 600.0f32.min(a.lay.h - 40.0)),
         Modal::About => (420.0, 210.0),
+        Modal::Update => (460.0, 290.0),
         Modal::Start => (780.0, 500.0f32.min(a.lay.h - 40.0)),
         Modal::NewProject => (580.0, 470.0),
         Modal::SeqSettings => (580.0, 270.0),
@@ -339,6 +340,7 @@ pub(super) fn pref_rows(a: &App) -> Vec<(&'static str, W, Kind)> {
             ("l_ui_scale", W::UiScale, Kind::Select),
             ("l_autosave", W::AutoSave, Kind::Select),
             ("c_show_start_pref", W::StartShow, Kind::Check),
+            ("c_upd_check", W::UpdCheck, Kind::Check),
         ],
     }
 }
@@ -418,6 +420,9 @@ pub(super) fn modal_items(a: &App, m: Modal) -> Vec<Item> {
         }
         Modal::Start => {
             v.push(it(W::StartNew, R::new(d.x + 20.0, d.y + 72.0, 246.0, 42.0), Kind::Accent, t("b_new_project")));
+            if let Some(s) = update_label() {
+                v.push(it(W::Update, R::new(d.x + 142.0, d.y + 36.0, 124.0, 26.0), Kind::Accent, s));
+            }
             v.push(it(W::StartOpen, R::new(d.x + 20.0, d.y + 120.0, 246.0, 34.0), Kind::Button, t("b_open_project")));
             for (k, _) in TEMPLATES.iter().enumerate() {
                 let (col, row) = ((k % 2) as f32, (k / 2) as f32);
@@ -454,8 +459,40 @@ pub(super) fn modal_items(a: &App, m: Modal) -> Vec<Item> {
             v.push(it(W::SeqOk, R::new(d.x + d.w - 18.0 - 150.0, d.y + d.h - 50.0, 150.0, 34.0), Kind::Accent, t(key)));
         }
         Modal::About => {}
+        Modal::Update => {
+            use crate::update::State;
+            let by = d.y + d.h - 52.0;
+            let half = (d.w - 36.0 - 10.0) / 2.0;
+            let (left, right) = (R::new(d.x + 18.0, by, half, 34.0), R::new(d.x + 28.0 + half, by, half, 34.0));
+            match crate::update::state() {
+                State::Available(_) => {
+                    v.push(it(W::UpdGo, left, Kind::Accent, t("b_upd_now")));
+                    v.push(it(W::UpdPage, right, Kind::Button, t("b_upd_page")));
+                }
+                State::Ready(_) => {
+                    v.push(it(W::UpdGo, left, Kind::Accent, t("b_upd_restart")));
+                    v.push(it(W::DlgClose, right, Kind::Button, t("b_upd_later")));
+                }
+                State::Failed(_) => {
+                    v.push(it(W::UpdGo, left, Kind::Accent, t("b_upd_again")));
+                    v.push(it(W::UpdPage, right, Kind::Button, t("b_upd_page")));
+                }
+                _ => {}
+            }
+        }
     }
     v
+}
+
+/// What the update button says; None while there's nothing to say.
+fn update_label() -> Option<String> {
+    use crate::update::State;
+    match crate::update::state() {
+        State::Available(r) => Some(t("upd_button").replace("{v}", &r.version)),
+        State::Downloading(_, pct) => Some(t("upd_getting").replace("{pct}", &pct.to_string())),
+        State::Ready(_) => Some(t("b_upd_restart").to_string()),
+        _ => None,
+    }
 }
 
 pub(super) fn main_items(a: &App) -> Vec<Item> {
@@ -463,6 +500,9 @@ pub(super) fn main_items(a: &App) -> Vec<Item> {
     let l = &a.lay;
     for (i, (x, w)) in a.menu_x.iter().enumerate() {
         v.push(it(W::Menu(i), R::new(*x, 0.0, *w, MENU_H), Kind::Menu, t(MENUS[i].0)));
+    }
+    if let Some(s) = update_label() {
+        v.push(it(W::Update, R::new(l.w - 158.0, 3.0, 150.0, MENU_H - 6.0), Kind::Accent, s));
     }
     // dock zones: a tab per panel
     for z in 0..4 {

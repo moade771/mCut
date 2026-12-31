@@ -601,15 +601,15 @@ pub fn split(clips: &mut Vec<Clip>, id: u32, t: i64, ids: &mut Ids) -> Option<u3
 }
 
 /// Split a clip and everything linked to it at `t`; the right-hand pieces stay linked
-/// to each other. Returns the ids that were split.
-pub fn split_group(clips: &mut Vec<Clip>, id: u32, t: i64, ids: &mut Ids) -> Vec<u32> {
+/// to each other. Returns what was split: (left piece = the old id, right piece).
+pub fn split_group(clips: &mut Vec<Clip>, id: u32, t: i64, ids: &mut Ids) -> Vec<(u32, u32)> {
     let members = group(clips, id);
     let mut rights = Vec::new();
     let mut done = Vec::new();
     for m in members {
         if let Some(r) = split(clips, m, t, ids) {
             rights.push(r);
-            done.push(m);
+            done.push((m, r));
         }
     }
     if rights.len() > 1 {
@@ -1186,7 +1186,8 @@ mod tests {
         let mut v = vec![v0, a];
         let mut ids = Ids(10);
         let done = split_group(&mut v, 1, 3 * HNS, &mut ids);
-        assert_eq!(done.len(), 2);
+        assert_eq!(done.iter().map(|d| d.0).collect::<Vec<_>>(), [1, 2]);
+        assert!(done.iter().all(|d| v.iter().any(|c| c.id == d.1 && c.start == 3 * HNS)));
         let rights: Vec<&Clip> = v.iter().filter(|c| c.start == 3 * HNS).collect();
         assert_eq!(rights.len(), 2);
         assert!(rights[0].link != 0 && rights[0].link == rights[1].link && rights[0].link != 7);

@@ -28,6 +28,7 @@ mod render;
 mod store;
 #[allow(dead_code)]
 mod ui;
+mod update;
 
 fn main() {
     // A crash leaves its reason in %TEMP%\mcut-crash.txt (the app has no console).
