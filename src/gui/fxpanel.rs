@@ -60,31 +60,38 @@ fn is_color(r: PRef) -> bool {
 pub(super) fn font_names() -> &'static [String] {
     static FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     FONTS.get_or_init(|| {
-        unsafe extern "system" fn cb(lf: *const LOGFONTW, _tm: *const TEXTMETRICW, _ty: u32, lp: LPARAM) -> i32 {
-            unsafe {
-                let v = &mut *(lp.0 as *mut Vec<String>);
-                let face = &(*lf).lfFaceName;
-                let n = face.iter().position(|c| *c == 0).unwrap_or(face.len());
-                let s = String::from_utf16_lossy(&face[..n]);
-                if !s.is_empty() && !s.starts_with('@') {
-                    v.push(s);
+        #[cfg(target_os = "macos")]
+        {
+            host::font_families()
+        }
+        #[cfg(windows)]
+        {
+            unsafe extern "system" fn cb(lf: *const LOGFONTW, _tm: *const TEXTMETRICW, _ty: u32, lp: LPARAM) -> i32 {
+                unsafe {
+                    let v = &mut *(lp.0 as *mut Vec<String>);
+                    let face = &(*lf).lfFaceName;
+                    let n = face.iter().position(|c| *c == 0).unwrap_or(face.len());
+                    let s = String::from_utf16_lossy(&face[..n]);
+                    if !s.is_empty() && !s.starts_with('@') {
+                        v.push(s);
+                    }
                 }
+                1
             }
-            1
+            let mut v: Vec<String> = Vec::new();
+            unsafe {
+                let dc = GetDC(None);
+                let lf = LOGFONTW { lfCharSet: DEFAULT_CHARSET, ..Default::default() };
+                EnumFontFamiliesExW(dc, &lf, Some(cb), LPARAM(&mut v as *mut Vec<String> as isize), 0);
+                ReleaseDC(None, dc);
+            }
+            v.sort_by_key(|s| s.to_lowercase());
+            v.dedup();
+            if v.is_empty() {
+                v.push("Segoe UI".into());
+            }
+            v
         }
-        let mut v: Vec<String> = Vec::new();
-        unsafe {
-            let dc = GetDC(None);
-            let lf = LOGFONTW { lfCharSet: DEFAULT_CHARSET, ..Default::default() };
-            EnumFontFamiliesExW(dc, &lf, Some(cb), LPARAM(&mut v as *mut Vec<String> as isize), 0);
-            ReleaseDC(None, dc);
-        }
-        v.sort_by_key(|s| s.to_lowercase());
-        v.dedup();
-        if v.is_empty() {
-            v.push("Segoe UI".into());
-        }
-        v
     })
 }
 
@@ -1302,9 +1309,7 @@ pub(super) fn draw_mini(a: &App, cv: &mut Canvas, w: W, r: R, hover: bool) {
 fn open_folder() {
     let Some(dir) = effects::folder() else { return };
     let _ = std::fs::create_dir_all(&dir);
-    unsafe {
-        windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(dir.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-    }
+    open_page(&dir.to_string_lossy());
 }
 
 // ------------------------------------------------------------------ library

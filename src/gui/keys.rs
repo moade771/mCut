@@ -169,11 +169,11 @@ impl KeyMap {
 
     /// The first key of a menu command, as text ("" if it has none).
     pub fn text_of(&self, cmd: Command) -> String {
-        ACTIONS.iter().position(|a| a.2 == Act::Cmd(cmd)).and_then(|i| self.keys[i].first()).map(|c| name(*c)).unwrap_or_default()
+        ACTIONS.iter().position(|a| a.2 == Act::Cmd(cmd)).and_then(|i| self.keys[i].first()).map(|c| display_name(*c)).unwrap_or_default()
     }
 
     pub fn text(&self, i: usize) -> String {
-        self.keys[i].iter().map(|c| name(*c)).collect::<Vec<_>>().join("   ")
+        self.keys[i].iter().map(|c| display_name(*c)).collect::<Vec<_>>().join("   ")
     }
 }
 
@@ -230,6 +230,26 @@ pub(super) fn name(c: Chord) -> String {
     s + &key_name(c.vk)
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn display_name(c: Chord) -> String {
+    let mut s = String::new();
+    if c.ctrl {
+        s += "Cmd+";
+    }
+    if c.shift {
+        s += "Shift+";
+    }
+    if c.alt {
+        s += "Opt+";
+    }
+    s + &key_name(c.vk)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn display_name(c: Chord) -> String {
+    name(c)
+}
+
 pub(super) fn parse(text: &str) -> Option<Chord> {
     if text.is_empty() {
         return None;
@@ -237,13 +257,13 @@ pub(super) fn parse(text: &str) -> Option<Chord> {
     let mut c = k(0);
     let mut rest = text;
     loop {
-        if let Some(r) = rest.strip_prefix("Ctrl+") {
+        if let Some(r) = rest.strip_prefix("Ctrl+").or_else(|| rest.strip_prefix("Cmd+")) {
             c.ctrl = true;
             rest = r;
         } else if let Some(r) = rest.strip_prefix("Shift+") {
             c.shift = true;
             rest = r;
-        } else if let Some(r) = rest.strip_prefix("Alt+") {
+        } else if let Some(r) = rest.strip_prefix("Alt+").or_else(|| rest.strip_prefix("Opt+")) {
             c.alt = true;
             rest = r;
         } else {
@@ -349,6 +369,7 @@ pub(super) fn capture(a: &mut App, vk: u32, ctrl: bool, shift: bool, alt: bool) 
     }
     a.key_capture = None;
     a.keymap.save();
+    sync_mac_menu(a);
     invalidate(a);
 }
 

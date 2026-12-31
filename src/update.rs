@@ -10,11 +10,15 @@
 //! Both work on their own thread and say how it goes through `state` (and `set_notify`).
 
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+#[cfg(windows)]
 use windows::Win32::Networking::WinHttp::*;
+#[cfg(windows)]
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+#[cfg(windows)]
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -191,11 +195,18 @@ fn plain(md: &str) -> String {
     lines.join("\n").replace("**", "").trim().to_string()
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const ASSET_SUFFIX: &str = "-macos-arm64.zip";
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+const ASSET_SUFFIX: &str = "-macos-x86_64.zip";
+#[cfg(not(target_os = "macos"))]
+const ASSET_SUFFIX: &str = "-win64.zip";
+
 /// The release in GitHub's answer; None when it has no zip for us.
 fn release(j: &Json) -> Result<Option<Release>> {
     for f in j.get("assets").map(Json::items).unwrap_or_default() {
         let text = |k: &str| f.get(k).and_then(Json::text).unwrap_or("");
-        let Some(version) = text("name").strip_prefix("mCut-").and_then(|n| n.strip_suffix("-win64.zip")) else { continue };
+        let Some(version) = text("name").strip_prefix("mCut-").and_then(|n| n.strip_suffix(ASSET_SUFFIX)) else { continue };
         if numbers(version).is_none() {
             continue;
         }
@@ -217,14 +228,17 @@ fn release(j: &Json) -> Result<Option<Release>> {
 
 // ------------------------------------------------------------------ downloading
 
+#[cfg(windows)]
 struct Handle(*mut c_void);
 
+#[cfg(windows)]
 impl Handle {
     fn new(h: *mut c_void) -> Result<Self> {
         if h.is_null() { Err(windows::core::Error::from_thread().into()) } else { Ok(Self(h)) }
     }
 }
 
+#[cfg(windows)]
 impl Drop for Handle {
     fn drop(&mut self) {
         unsafe {
@@ -234,6 +248,7 @@ impl Drop for Handle {
 }
 
 /// GET `url` (redirects are followed, never from https to http).
+#[cfg(windows)]
 fn get(url: &str, max: usize, mut progress: impl FnMut(usize)) -> Result<Vec<u8>> {
     let wide: Vec<u16> = url.encode_utf16().collect();
     let mut p = URL_COMPONENTS {
@@ -281,10 +296,23 @@ fn get(url: &str, max: usize, mut progress: impl FnMut(usize)) -> Result<Vec<u8>
     }
 }
 
+#[cfg(windows)]
 fn sha256(data: &[u8]) -> Result<String> {
     let mut h = [0u8; 32];
     unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut h) }.ok()?;
     Ok(h.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(target_os = "macos")]
+fn get(url: &str, max: usize, mut progress: impl FnMut(usize)) -> Result<Vec<u8>> {
+    let data = crate::platform::http_get(url, max)?;
+    progress(data.len());
+    Ok(data)
+}
+
+#[cfg(target_os = "macos")]
+fn sha256(data: &[u8]) -> Result<String> {
+    Ok(crate::platform::sha256_hex(data))
 }
 
 // ------------------------------------------------------------------ the zip
@@ -512,13 +540,14 @@ mod tests {
 
     #[test]
     fn finds_the_release() {
+        let pkg = format!("mCut-0.2.0{ASSET_SUFFIX}");
         let (url, sum) = (format!("{FILES}0.2.0/x.zip"), format!("sha256:{}", "AB".repeat(32)));
-        let r = release(&answer("mCut-0.2.0-win64.zip", &url, &sum)).unwrap().unwrap();
+        let r = release(&answer(&pkg, &url, &sum)).unwrap().unwrap();
         assert_eq!((r.version.as_str(), r.size, r.notes.as_str(), r.sha256.as_str()), ("0.2.0", 12, "New:\n- a", "ab".repeat(32).as_str()));
         // Other files, a download from somewhere else, and one without its checksum.
         assert_eq!(release(&answer("mCut-src.zip", &url, &sum)).unwrap(), None);
-        assert!(release(&answer("mCut-0.2.0-win64.zip", "https://example.com/x.zip", &sum)).is_err());
-        assert!(release(&answer("mCut-0.2.0-win64.zip", &url, "")).is_err());
+        assert!(release(&answer(&pkg, "https://example.com/x.zip", &sum)).is_err());
+        assert!(release(&answer(&pkg, &url, "")).is_err());
     }
 
     /// A zip with one file.

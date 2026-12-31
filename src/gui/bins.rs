@@ -79,10 +79,7 @@ pub(super) fn start_rename(a: &mut App, k: usize) {
     a.bin_edit = Some(k);
     a.edit_for = None;
     sync_edit(a);
-    unsafe {
-        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(a.edit));
-        SendMessageW(a.edit, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
-    }
+    focus_edit(a, a.edit, true);
 }
 
 /// Files dropped on the Project list: into the bin under the pointer (or its file's

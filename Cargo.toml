@@ -2,17 +2,19 @@
 name = "mcut"
 version = "0.2.0"
 edition = "2024"
-description = "A light, fast video editor for Windows."
+description = "A light, fast video editor for Windows and macOS."
 
 [dependencies]
 anyhow = "1.0.105"
 # Unpacks the downloaded update.
 miniz_oxide = "0.8.9"
 tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
+
+[target.'cfg(windows)'.dependencies]
 # (the same one `windows` uses; its `implement` macro needs it by name)
 windows-core = "0.62.2"
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.62.2"
 features = [
   "Win32_Foundation",

@@ -10,12 +10,21 @@
 
 use anyhow::{Context, Result, bail};
 use std::fs::File;
+#[cfg(windows)]
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::sync::Arc;
+use std::sync::Mutex;
+#[cfg(windows)]
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, S_OK};
+#[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::*;
+#[cfg(windows)]
 use windows::core::{BOOL, HRESULT, IUnknown, Interface, Ref, implement};
 
 /// Pieces closer together than this are read in one go: skipping less costs a hard disk
@@ -66,7 +75,10 @@ fn enabled(b: &[u8], trak: Bx) -> bool {
 
 fn read_exact_at(f: &File, mut buf: &mut [u8], mut at: u64) -> Result<()> {
     while !buf.is_empty() {
+        #[cfg(windows)]
         let n = f.seek_read(buf, at)?;
+        #[cfg(unix)]
+        let n = f.read_at(buf, at)?;
         if n == 0 {
             bail!("the file ends early");
         }
@@ -123,8 +135,13 @@ impl Save {
 impl Sound {
 /// The file, its length, its type box and its index.
 fn index(src: &Path) -> Result<(File, u64, Vec<u8>, Vec<u8>)> {
-    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
-    let f = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_RANDOM_ACCESS).open(src)?;
+    #[cfg(windows)]
+    let f = {
+        const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+        std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_RANDOM_ACCESS).open(src)?
+    };
+    #[cfg(not(windows))]
+    let f = std::fs::OpenOptions::new().read(true).open(src)?;
     let len = f.metadata()?.len();
     // The top level: find the type and the index.
     let (mut ftyp, mut moov) = (None, None);
@@ -371,7 +388,11 @@ pub fn open(src: &Path, nth: usize) -> Result<Sound> {
         }
         let mut save = self.save.lock().unwrap();
         if let Some(s) = save.as_mut() {
-            if s.f.seek_write(out, at).is_ok_and(|n| n == out.len()) {
+            #[cfg(windows)]
+            let ok = s.f.seek_write(out, at).is_ok_and(|n| n == out.len());
+            #[cfg(unix)]
+            let ok = s.f.write_at(out, at).is_ok_and(|n| n == out.len());
+            if ok {
                 s.add(at, end);
             }
         }
@@ -379,6 +400,7 @@ pub fn open(src: &Path, nth: usize) -> Result<Sound> {
     }
 
     /// This file as Media Foundation reads it.
+    #[cfg(windows)]
     pub fn stream(self: &Arc<Self>) -> IMFByteStream {
         let (tx, rx) = channel::<Job>();
         let (snd, done) = (self.clone(), Arc::new(Mutex::new(Vec::new())));
@@ -400,6 +422,7 @@ pub fn open(src: &Path, nth: usize) -> Result<Sound> {
 }
 
 /// A read to do on the stream's own thread.
+#[cfg(windows)]
 struct Job {
     at: u64,
     to: *mut u8,
@@ -407,8 +430,10 @@ struct Job {
     result: IMFAsyncResult,
 }
 // Media Foundation's results and callbacks may be used from any thread.
+#[cfg(windows)]
 unsafe impl Send for Job {}
 
+#[cfg(windows)]
 #[implement(IMFByteStream)]
 struct Stream {
     s: Arc<Sound>,
@@ -418,8 +443,10 @@ struct Stream {
     done: Arc<Mutex<Vec<(usize, std::result::Result<u32, HRESULT>)>>>,
 }
 
+#[cfg(windows)]
 type W<T> = windows::core::Result<T>;
 
+#[cfg(windows)]
 impl IMFByteStream_Impl for Stream_Impl {
     fn GetCapabilities(&self) -> W<u32> {
         Ok(MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE)

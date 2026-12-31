@@ -3,6 +3,7 @@
 //! cached so a playback frame only restores them and draws the picture and playhead.
 
 use tiny_skia::PathBuilder;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::*;
 
 use super::*;
@@ -19,6 +20,7 @@ pub(super) fn on_sel_color() -> u32 {
     on_sel()
 }
 
+#[cfg(windows)]
 pub(super) fn paint_main(a: &mut App, hdc: HDC, rc: RECT) {
     let _t = crate::prof::time(if a.dirty_full { "ui.paint (full)" } else { "ui.paint (partial)" });
     crate::prof::event("paint");
@@ -29,6 +31,37 @@ pub(super) fn paint_main(a: &mut App, hdc: HDC, rc: RECT) {
         a.dirty_full = true;
     }
     let Some(mut surface) = a.surface.take() else { return };
+    let dc = surface.dc;
+    render_main_into(a, &mut surface);
+    let (x0, y0) = (rc.left.max(0), rc.top.max(0));
+    let (x1, y1) = (rc.right.min(dw as i32), rc.bottom.min(dh as i32));
+    unsafe {
+        if x1 > x0 && y1 > y0 {
+            let _ = BitBlt(hdc, x0, y0, x1 - x0, y1 - y0, Some(dc), x0, y0, SRCCOPY);
+        }
+    }
+    a.surface = Some(surface);
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn paint_main_mac(a: &mut App) {
+    let _t = crate::prof::time(if a.dirty_full { "ui.paint (full)" } else { "ui.paint (partial)" });
+    crate::prof::event("paint");
+    let s = a.scale;
+    let (dw, dh) = ((a.lay.w * s).ceil() as u32, (a.lay.h * s).ceil() as u32);
+    if a.surface.as_ref().is_none_or(|sf| sf.w != dw || sf.h != dh) {
+        a.surface = Surface::new(dw.max(1), dh.max(1));
+        a.dirty_full = true;
+    }
+    let Some(mut surface) = a.surface.take() else { return };
+    render_main_into(a, &mut surface);
+    let (sw, sh) = (surface.w, surface.h);
+    host::present(a.hwnd, surface.bytes(), sw, sh);
+    a.surface = Some(surface);
+}
+
+fn render_main_into(a: &mut App, surface: &mut Surface) {
+    let s = a.scale;
     let dc = surface.dc;
     let (full, prev, tl, frame) = (a.dirty_full, a.dirty_prev, a.dirty_tl, a.dirty_frame || a.dirty_zone.is_some());
     if full || prev || tl || frame {
@@ -49,6 +82,7 @@ pub(super) fn paint_main(a: &mut App, hdc: HDC, rc: RECT) {
             }
         }
         cv.flush_text(dc, &a.fonts);
+        #[cfg(windows)]
         unsafe {
             let _ = GdiFlush();
         }
@@ -67,6 +101,7 @@ pub(super) fn paint_main(a: &mut App, hdc: HDC, rc: RECT) {
         }
         if late {
             cv.flush_text(dc, &a.fonts);
+            #[cfg(windows)]
             unsafe {
                 let _ = GdiFlush();
             }
@@ -96,15 +131,6 @@ pub(super) fn paint_main(a: &mut App, hdc: HDC, rc: RECT) {
     a.dirty_tl = false;
     a.dirty_frame = false;
     a.dirty_zone = None;
-    // Copy only what Windows asked to have repainted.
-    let (x0, y0) = (rc.left.max(0), rc.top.max(0));
-    let (x1, y1) = (rc.right.min(dw as i32), rc.bottom.min(dh as i32));
-    unsafe {
-        if x1 > x0 && y1 > y0 {
-            let _ = BitBlt(hdc, x0, y0, x1 - x0, y1 - y0, Some(dc), x0, y0, SRCCOPY);
-        }
-    }
-    a.surface = Some(surface);
 }
 
 fn inside(r: R, area: R) -> bool {
@@ -120,7 +146,9 @@ fn draw_all(a: &mut App, cv: &mut Canvas) {
     {
         let _t = crate::prof::time("ui.all.background");
         cv.background(l.w, l.h);
-        cv.bar(l.menu, false);
+        if l.menu.h > 0.0 {
+            cv.bar(l.menu, false);
+        }
         cv.bar(l.tools, false);
     }
     {
@@ -627,8 +655,7 @@ pub(super) fn draw_item(a: &mut App, cv: &mut Canvas, i: &Item) {
         }
         Kind::LibItem => fxpanel::draw_lib_item(a, cv, i.w, i.r, hover),
         Kind::Field => {
-            let f = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
-            let focused = f == a.edit || f == a.edit_ml || f == a.edit_search;
+            let focused = any_edit_focused(a);
             cv.field(i.r, focused);
         }
         Kind::Area => {}
@@ -882,7 +909,19 @@ fn draw_modal(a: &mut App, cv: &mut Canvas, m: Modal) {
                     label(cv, d.x + 18.0, r.y, 205.0, key);
                 }
             }
-            cv.text_wrap(R::new(d.x + 18.0, d.y + d.h - 40.0, d.w - 36.0, 30.0), t(["ph_general", "ph_editing", "ph_playback"][a.pref_tab.min(2)]), th.dim, Font::Small);
+            let hint_raw = t(["ph_general", "ph_editing", "ph_playback"][a.pref_tab.min(2)]);
+            #[cfg(target_os = "macos")]
+            let hint_owned = hint_raw
+                .replace("Ctrl+Shift+", "Cmd+Shift+")
+                .replace("Ctrl+", "Cmd+")
+                .replace("Strg+Umschalt+", "Cmd+Shift+")
+                .replace("Strg+", "Cmd+")
+                .replace("Alt+", "Opt+");
+            #[cfg(target_os = "macos")]
+            let hint = hint_owned.as_str();
+            #[cfg(not(target_os = "macos"))]
+            let hint = hint_raw;
+            cv.text_wrap(R::new(d.x + 18.0, d.y + d.h - 40.0, d.w - 36.0, 30.0), hint, th.dim, Font::Small);
         }
         Modal::Keys => keys::draw_footer(a, cv, d),
         Modal::Start => {
@@ -937,7 +976,11 @@ fn draw_modal(a: &mut App, cv: &mut Canvas, m: Modal) {
         Modal::About => {
             cv.icon(&a.ic.play, d.x + 22.0, d.y + 48.0);
             cv.text(R::new(d.x + 48.0, d.y + 40.0, d.w - 60.0, 30.0), format!("mCut {}", env!("CARGO_PKG_VERSION")), th.head, Font::Title, Align::Left, false);
-            cv.text_wrap(R::new(d.x + 22.0, d.y + 84.0, d.w - 44.0, d.h - 100.0), t("about_text"), th.text, Font::Normal);
+            #[cfg(target_os = "macos")]
+            let about = "A light, fast video editor for macOS: simple to start with, with the tools of a full editor. Native AppKit & CoreText UI, Metal GPU compositing, and AVFoundation / VideoToolbox hardware codecs.";
+            #[cfg(not(target_os = "macos"))]
+            let about = t("about_text");
+            cv.text_wrap(R::new(d.x + 22.0, d.y + 84.0, d.w - 44.0, d.h - 100.0), about, th.text, Font::Normal);
         }
     }
     if m == Modal::Update {

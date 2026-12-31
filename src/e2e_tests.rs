@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+#[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup};
+#[cfg(windows)]
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 use crate::export;
@@ -13,9 +15,14 @@ use crate::model::*;
 use crate::render::{Compositor, mix};
 
 fn init() {
+    #[cfg(windows)]
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        crate::platform::init_thread_media();
     }
 }
 
@@ -426,6 +433,7 @@ fn e2e_load_bench() {
 
 /// Reading only the sound of a file gives exactly what reading all of it does:
 /// `MCUT_TEST_MEDIA=<video;video;...> cargo test --release e2e_audio_same -- --ignored --nocapture`
+#[cfg(windows)]
 #[test]
 #[ignore]
 fn e2e_audio_same() {
@@ -636,6 +644,7 @@ fn e2e_sound_bench() {
 /// Sound read in jumps (what's needed first) is the same as read from start to end, and
 /// doesn't click where the stretches meet.
 /// `MCUT_TEST_MEDIA=<videos over 40 s> cargo test --release e2e_sound_jumps -- --ignored --nocapture`
+#[cfg(windows)]
 #[test]
 #[ignore]
 fn e2e_sound_jumps() {
@@ -733,4 +742,126 @@ fn e2e_120() {
             before = Some(x);
         }
     }
+}
+
+/// Self-contained macOS end-to-end test: generates a synthetic 1080p MP4 clip (with audio),
+/// probes & thumbnails it, verifies VideoReader sequential + backward seeks, runs Metal GPU
+/// vs CPU 1080p compositing + NV12 parity, builds a proxy and verifies frame fidelity, and
+/// exports a multi-clip timeline with effects, Cross Dissolve, CoreText title, and AAC audio.
+#[cfg(target_os = "macos")]
+#[test]
+fn e2e_mac_full_pipeline() {
+    init();
+    let dir = std::env::temp_dir().join(format!("mcut-e2e-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let src = dir.join("synthetic-1080p.mp4");
+    let out = dir.join("final-edit.mp4");
+
+    // 1. Generate a 2-second 1080p 30fps test video with animated Fractal Noise + audio tone.
+    let len = 2 * HNS;
+    let mut gen_clip = Clip::new(1, 0, GEN, 0, 0, len);
+    gen_clip.drawn = Some(Gen::new(0, 0.0));
+    let mut fx = crate::effects::FxInst::new(&crate::effects::get("Fractal Noise").unwrap());
+    fx.params[5].toggle_anim(0);
+    fx.params[5].set_at(len, 720.0, 0);
+    gen_clip.fx.push(fx);
+    // Add a synthetic audio clip backed by a 440Hz WAV file.
+    let wav = dir.join("tone.wav");
+    {
+        let sr = 48_000u32;
+        let frames = sr * 2;
+        let data_bytes = frames * 4;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        buf.extend_from_slice(&sr.to_le_bytes());
+        buf.extend_from_slice(&(sr * 4).to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let v = ((i as f64 * 440.0 * std::f64::consts::TAU / sr as f64).sin() * 12000.0) as i16;
+            buf.extend_from_slice(&v.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&wav, buf).unwrap();
+    }
+    let wav_m = Arc::new(MediaShared::new(wav.clone()));
+    let wav_info = media::probe(&wav).unwrap();
+    let _ = wav_m.info.set(wav_info);
+    let _ = wav_m.pcm.set(media::decode_audio(&wav).unwrap());
+    let aud_clip = Clip::new(2, 2, 0, 0, 0, len);
+    let gen_tl = Arc::new(Timeline { clips: vec![gen_clip, aud_clip], media: vec![wav_m], tracks: default_tracks(), fps: 30 });
+    let st = Arc::new(export::State::default());
+    let job = export::Job { path: src.clone(), w: 1280, h: 720, fps: 30, bitrate: 6_000_000, start: 0, end: len, tl: gen_tl };
+    export::run_blocking(&job, &st).unwrap();
+    let info = media::probe(&src).unwrap();
+    assert_eq!(info.kind, MediaKind::Video);
+    assert_eq!((info.width, info.height), (1280, 720));
+    assert!(info.has_audio);
+    let th = media::thumbnail(&src, &info, 192, 108).unwrap();
+    assert!(th.data.iter().any(|&b| b > 16), "thumbnail is all black");
+
+    let mut r = VideoReader::open(&src, Some((480, 270))).unwrap();
+    for k in 0..15 {
+        let f = r.frame_at(k * HNS / 30).unwrap().unwrap();
+        assert_eq!(f.data.len(), (f.w * f.h * 4) as usize);
+    }
+    let f_mid = r.frame_at(HNS).unwrap().unwrap().ts;
+    let f_back = r.frame_at(HNS / 10).unwrap().unwrap().ts;
+    assert!(f_back < f_mid, "backward seek failed: {f_back} vs {f_mid}");
+
+    let m = Arc::new(MediaShared::new(src.clone()));
+    let _ = m.info.set(info.clone());
+    let pcm = media::decode_audio(&src).unwrap();
+    assert!(pcm.frames() > 48_000, "decoded audio too short: {}", pcm.frames());
+    let _ = m.pcm.set(pcm);
+
+    let half = len / 2;
+    let mut p1 = Clip::new(1, 0, 0, 0, 0, half);
+    p1.fx.push(crate::effects::FxInst::new(&crate::effects::get("Gaussian Blur").unwrap()));
+    p1.motion.scale.toggle_anim(0);
+    p1.motion.scale.set_at(half, 140.0, 0);
+    let mut p2 = Clip::new(2, 0, 0, half, half, len);
+    p2.tin = Some(crate::effects::Trans::new(&crate::effects::get("Cross Dissolve").unwrap(), HNS / 2));
+    let mut title = Clip::new(3, 1, TITLE, 0, 0, len);
+    title.text = "mCut macOS".into();
+    title.style.size.v = 72.0;
+    title.fx.push(crate::effects::FxInst::new(&crate::effects::get("Drop Shadow").unwrap()));
+    let mut sound = Clip::new(4, 2, 0, 0, 0, len);
+    sound.fade_in = 0.2;
+    let tl = Arc::new(Timeline { clips: vec![p1, p2, title, sound], media: vec![m.clone()], tracks: default_tracks(), fps: 30 });
+
+    let mut gpu_c = Compositor::with_gpu(640, 360, true).unwrap();
+    let mut cpu_c = Compositor::with_gpu(640, 360, false).unwrap();
+    assert!(gpu_c.is_gpu() && !cpu_c.is_gpu());
+    let g_px = gpu_c.render(&tl, half).to_vec();
+    let c_px = cpu_c.render(&tl, half).to_vec();
+    let mean_diff = g_px.iter().zip(&c_px).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / g_px.len() as f64;
+    assert!(mean_diff < 12.0, "GPU vs CPU mean diff too large: {mean_diff:.2}");
+
+    crate::proxy::make(&m).unwrap();
+    let simple_tl = Timeline { clips: vec![Clip::new(1, 0, 0, 0, 0, len)], media: vec![m.clone()], tracks: default_tracks(), fps: 30 };
+    let mut orig_c = Compositor::new(480, 270).unwrap();
+    let mut proxy_c = Compositor::new(480, 270).unwrap();
+    proxy_c.preview = true;
+    let p_px = proxy_c.render(&simple_tl, HNS).to_vec();
+    let o_px = orig_c.render(&simple_tl, HNS).to_vec();
+    let p_diff = p_px.iter().zip(&o_px).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / p_px.len() as f64;
+    assert!(p_diff < 12.0, "proxy vs original mean diff too large: {p_diff:.2}");
+
+    let st2 = Arc::new(export::State::default());
+    let job2 = export::Job { path: out.clone(), w: 1280, h: 720, fps: 30, bitrate: 6_000_000, start: 0, end: tl.end(), tl: tl.clone() };
+    export::run_blocking(&job2, &st2).unwrap();
+    let back = media::probe(&out).unwrap();
+    assert_eq!((back.width, back.height), (1280, 720));
+    assert!(back.has_audio);
+    assert!((back.duration - tl.end()).abs() < HNS / 5, "duration {} vs {}", back.duration, tl.end());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

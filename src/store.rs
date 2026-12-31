@@ -130,7 +130,7 @@ impl Default for Settings {
 }
 
 fn settings_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("mCut").join("settings.ini"))
+    crate::platform::app_support_dir().map(|d| d.join("settings.ini"))
 }
 
 impl Settings {
@@ -643,9 +643,9 @@ pub fn recent_info(path: &Path) -> RecentInfo {
     info
 }
 
-/// `Documents\mCut Projects`, where new projects go unless another folder is chosen.
+/// `Documents/mCut Projects`, where new projects go unless another folder is chosen.
 pub fn default_project_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join("Documents").join("mCut Projects")).unwrap_or_else(|| PathBuf::from("."))
+    crate::platform::default_project_dir()
 }
 
 /// A file name in `dir` for project `name` that isn't taken yet.
@@ -664,7 +664,7 @@ pub fn free_project_path(dir: &Path, name: &str) -> PathBuf {
 // ------------------------------------------------------------------ shortcuts
 
 fn keys_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("mCut").join("keys.ini"))
+    crate::platform::app_support_dir().map(|d| d.join("keys.ini"))
 }
 
 /// Changed keyboard shortcuts: (action id, keys like "Ctrl+K, Ctrl+B"; empty = none).
@@ -687,10 +687,10 @@ pub fn save_keys(lines: &[(String, String)]) {
 
 // ------------------------------------------------------------------ presets
 
-/// `%APPDATA%\mCut\presets`: one `.txt` file per preset (Motion and effects of a clip,
+/// App presets folder: one `.txt` file per preset (Motion and effects of a clip,
 /// in the project file's format), named after the file.
 pub fn presets_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("mCut").join("presets"))
+    crate::platform::app_support_dir().map(|d| d.join("presets"))
 }
 
 pub struct Preset {

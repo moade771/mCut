@@ -8,18 +8,14 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-use windows::core::PCWSTR;
 
 use crate::audio_out::AudioOut;
 use crate::model::{HNS, Timeline};
+use crate::platform::{WinHandle, display_refresh_rate, init_thread_media, post_app_msg};
 use crate::render::{Compositor, Decoders};
 
-pub const WM_ENGINE_FRAME: u32 = WM_APP + 10;
-pub const WM_ENGINE_STOPPED: u32 = WM_APP + 11;
+pub const WM_ENGINE_FRAME: u32 = 0x8000 + 10;
+pub const WM_ENGINE_STOPPED: u32 = 0x8000 + 11;
 
 pub enum Cmd {
     Timeline(Arc<Timeline>),
@@ -61,12 +57,11 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(hwnd: HWND) -> Engine {
+    pub fn start(hwnd: WinHandle) -> Engine {
         let (tx, rx) = channel();
         let shared = Arc::new(Shared::default());
         let sh = shared.clone();
-        let hw = hwnd.0 as isize;
-        let th = std::thread::Builder::new().name("preview".into()).spawn(move || run(rx, sh, hw)).ok();
+        let th = std::thread::Builder::new().name("preview".into()).spawn(move || run(rx, sh, hwnd)).ok();
         Engine { tx, shared, th }
     }
 
@@ -103,24 +98,14 @@ fn every(fps: u32, hz: u32) -> u32 {
 }
 
 /// How many pictures a second the screen with the window shows (60 if unknown).
-fn refresh_rate(hwnd: HWND) -> u32 {
-    unsafe {
-        let mut mi = MONITORINFOEXW::default();
-        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
-        let ok = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi.monitorInfo).as_bool()
-            && EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool();
-        // (0 and 1 mean "the default")
-        if ok && dm.dmDisplayFrequency > 1 { dm.dmDisplayFrequency } else { 60 }
-    }
+fn refresh_rate(hwnd: WinHandle) -> u32 {
+    display_refresh_rate(hwnd)
 }
 
-fn run(rx: Receiver<Cmd>, sh: Arc<Shared>, hwnd: isize) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    let post = |msg: u32| unsafe {
-        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(0), LPARAM(0));
+fn run(rx: Receiver<Cmd>, sh: Arc<Shared>, hwnd: WinHandle) {
+    init_thread_media();
+    let post = |msg: u32| {
+        post_app_msg(hwnd, msg, 0, 0);
     };
     let mut tl: Option<Arc<Timeline>> = None;
     let mut size = (0u32, 0u32);
@@ -326,7 +311,7 @@ fn run(rx: Receiver<Cmd>, sh: Arc<Shared>, hwnd: isize) {
             let Some(at) = p.at else {
                 // Pre-roll: the first frame first, then start the clock and the sound.
                 sh.pos.store(p.from, Ordering::Relaxed);
-                p.every = every(tlr.fps, refresh_rate(HWND(hwnd as *mut _)));
+                p.every = every(tlr.fps, refresh_rate(hwnd));
                 crate::proxy::set_seeking(true);
                 publish(cp, &mut dec, p.from);
                 crate::proxy::set_seeking(false);

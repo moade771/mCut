@@ -3,26 +3,35 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+#[cfg(windows)]
 use windows::Win32::Foundation::*;
+#[cfg(windows)]
 use windows::Win32::System::Com::*;
+#[cfg(windows)]
 use windows::Win32::UI::Controls::Dialogs::*;
+#[cfg(windows)]
 use windows::Win32::UI::Controls::EM_SETSEL;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
+#[cfg(windows)]
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use super::*;
 use crate::i18n::LANG_NAMES;
 use crate::media::MediaKind;
+use crate::platform::{WinHandle, init_thread_media, post_app_msg};
 use crate::store::{self, DEFAULT_LEFT_W, DEFAULT_RIGHT_W, DEFAULT_TL_H};
 
 pub(super) const MEDIA_FILTER: &str = "*.mp4;*.mov;*.mkv;*.avi;*.wmv;*.m4v;*.webm;*.mts;*.m2ts;*.3gp;*.mp3;*.wav;*.m4a;*.aac;*.flac;*.wma;*.ogg;*.opus;*.png;*.jpg;*.jpeg;*.jfif;*.bmp;*.gif;*.tif;*.tiff;*.webp";
 
 // ------------------------------------------------------------------ menus
 
+#[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Command {
-    New,
+    New = 0,
     Open,
     Save,
     SaveAs,
@@ -104,6 +113,96 @@ pub(super) enum Command {
     AddRect,
     AddEllipse,
     AddBlurred,
+}
+
+impl Command {
+    pub(super) fn from_tag(tag: i32) -> Option<Command> {
+        const ALL: &[Command] = &[
+            Command::New,
+            Command::Open,
+            Command::Save,
+            Command::SaveAs,
+            Command::Import,
+            Command::Export,
+            Command::Exit,
+            Command::Undo,
+            Command::Redo,
+            Command::Cut,
+            Command::Copy,
+            Command::Paste,
+            Command::Delete,
+            Command::RippleDelete,
+            Command::SelectAll,
+            Command::Deselect,
+            Command::Prefs,
+            Command::Split,
+            Command::AddTitle,
+            Command::Mute,
+            Command::Fill,
+            Command::ResetClip,
+            Command::PlayPause,
+            Command::GoStart,
+            Command::GoEnd,
+            Command::MarkIn,
+            Command::MarkOut,
+            Command::ClearInOut,
+            Command::TrimStart,
+            Command::TrimEnd,
+            Command::Magnet,
+            Command::Attach,
+            Command::Snap,
+            Command::AddMarker,
+            Command::NextEdit,
+            Command::PrevEdit,
+            Command::ClearMarkers,
+            Command::ZoomIn,
+            Command::ZoomOut,
+            Command::ZoomFit,
+            Command::ResFull,
+            Command::ResHalf,
+            Command::ResQuarter,
+            Command::ResetLayout,
+            Command::UiBigger,
+            Command::UiSmaller,
+            Command::Keys,
+            Command::About,
+            Command::CheckUpdate,
+            Command::GetEffects,
+            Command::AddVTrack,
+            Command::AddATrack,
+            Command::DeleteTrack,
+            Command::DeleteEmptyTracks,
+            Command::Link,
+            Command::Unlink,
+            Command::LinkedSel,
+            Command::ApplyTransition,
+            Command::RemoveEffects,
+            Command::KeyLinear,
+            Command::KeyHold,
+            Command::KeyEase,
+            Command::KeyBezier,
+            Command::KeyEaseIn,
+            Command::KeyEaseOut,
+            Command::ToggleGraph,
+            Command::ApplyAudioTransition,
+            Command::AddAdjust,
+            Command::SavePreset,
+            Command::DeletePreset,
+            Command::ToggleFav,
+            Command::NewBin,
+            Command::RenameBin,
+            Command::DeleteBin,
+            Command::MoveToRoot,
+            Command::SeqSettings,
+            Command::StartWindow,
+            Command::RemoveRecent,
+            Command::AddSolid,
+            Command::AddRect,
+            Command::AddEllipse,
+            Command::AddBlurred,
+        ];
+        ALL.get(usize::try_from(tag).ok()?).copied()
+    }
 }
 
 /// One menu row: translation key, shortcut text, command (None = separator).
@@ -275,7 +374,7 @@ pub(super) fn open_modal(a: &mut App, m: Modal) {
 
 fn set_ui_scale(a: &mut App, i: usize) {
     a.s.ui_scale = i.min(UI_SCALES.len() - 1);
-    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(a.hwnd) };
+    let dpi = get_dpi(a.hwnd);
     apply_scale(a, scale_for(dpi, a.s.ui_scale));
     a.s.save();
 }
@@ -483,16 +582,14 @@ pub(super) fn exec(a: &mut App, c: Command) {
 }
 
 /// Run a command from a menu or shortcut (may show a dialog: never inside `with_app`).
-pub(super) fn run_command(hwnd: HWND, c: Command) {
+pub(super) fn run_command(hwnd: WinHandle, c: Command) {
     match c {
         C::New => do_new(hwnd),
         C::Open => do_open(hwnd),
         C::Save => do_save(hwnd, false),
         C::SaveAs => do_save(hwnd, true),
         C::Import => do_import(hwnd),
-        C::Exit => unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-        },
+        C::Exit => request_close(hwnd),
         C::DeletePreset => {
             let Some(p) = with_app(|a| a.ctx_preset.take().and_then(|n| a.presets.iter().find(|p| p.name == n).map(|p| (p.name.clone(), p.path.clone())))).flatten() else { return };
             if confirm(hwnd, &t("q_delete_preset").replace("{name}", &p.0)) {
@@ -562,7 +659,7 @@ pub(super) enum Deferred {
     Restart,
 }
 
-pub(super) fn run_deferred(hwnd: HWND, d: Option<Deferred>) {
+pub(super) fn run_deferred(hwnd: WinHandle, d: Option<Deferred>) {
     match d {
         Some(Deferred::Cmd(c)) => run_command(hwnd, c),
         Some(Deferred::OpenMenu(m)) => {
@@ -625,15 +722,20 @@ pub(super) fn run_deferred(hwnd: HWND, d: Option<Deferred>) {
     }
 }
 
-/// Open a web page in the browser.
+/// Open a web page or folder in the OS default handler.
 pub(super) fn open_page(url: &str) {
+    #[cfg(windows)]
     unsafe {
         windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        host::open_external(url);
     }
 }
 
 /// Save the project, then close and start the updated mCut with it.
-fn restart(hwnd: HWND) {
+fn restart(hwnd: WinHandle) {
     let unsaved = || with_app(|a| !a.clips.is_empty() && (a.project.is_none() || a.edits != a.saved_edits)).unwrap_or(false);
     if unsaved() {
         do_save(hwnd, false);
@@ -645,32 +747,38 @@ fn restart(hwnd: HWND) {
         a.modal = None;
         a.restart = true;
     });
-    unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-    }
+    request_close(hwnd);
 }
 
 /// The system colour picker. `cur` and the result are 0xRRGGBB.
-fn pick_color(hwnd: HWND, cur: u32) -> Option<u32> {
-    use windows::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
-    static CUSTOM: std::sync::Mutex<[u32; 16]> = std::sync::Mutex::new([0xFFFFFF; 16]);
-    let mut custom = CUSTOM.lock().ok()?;
-    let mut cc = CHOOSECOLORW {
-        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-        hwndOwner: hwnd,
-        rgbResult: ui::colorref(cur),
-        lpCustColors: custom.as_mut_ptr() as *mut windows::Win32::Foundation::COLORREF,
-        Flags: CC_RGBINIT | CC_FULLOPEN,
-        ..Default::default()
-    };
-    if !unsafe { ChooseColorW(&mut cc) }.as_bool() {
-        return None;
+fn pick_color(hwnd: WinHandle, cur: u32) -> Option<u32> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
+        static CUSTOM: std::sync::Mutex<[u32; 16]> = std::sync::Mutex::new([0xFFFFFF; 16]);
+        let mut custom = CUSTOM.lock().ok()?;
+        let mut cc = CHOOSECOLORW {
+            lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+            hwndOwner: HWND(hwnd as *mut _),
+            rgbResult: ui::colorref(cur),
+            lpCustColors: custom.as_mut_ptr() as *mut windows::Win32::Foundation::COLORREF,
+            Flags: CC_RGBINIT | CC_FULLOPEN,
+            ..Default::default()
+        };
+        if !unsafe { ChooseColorW(&mut cc) }.as_bool() {
+            return None;
+        }
+        let v = cc.rgbResult.0;
+        Some(((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF))
     }
-    let v = cc.rgbResult.0;
-    Some(((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF))
+    #[cfg(target_os = "macos")]
+    {
+        let _ = hwnd;
+        host::pick_color(cur)
+    }
 }
 
-pub(super) fn click(hwnd: HWND, w: W, kind: Kind) {
+pub(super) fn click(hwnd: WinHandle, w: W, kind: Kind) {
     if kind == Kind::Select {
         open_select(w);
         return;
@@ -792,13 +900,15 @@ pub(super) fn click(hwnd: HWND, w: W, kind: Kind) {
 /// Keyboard shortcuts (the usual editor keys). Returns (handled, work to do outside `with_app`).
 pub(super) fn on_key(a: &mut App, vk: u32, ctrl: bool, shift: bool, alt: bool) -> (bool, Option<Deferred>) {
     let key = |c: char| vk == c as u32;
-    let is = |v: VIRTUAL_KEY| vk == v.0 as u32;
+    const VK_ESC_U32: u32 = 0x1B;
+    const VK_RET_U32: u32 = 0x0D;
+    const VK_F10_U32: u32 = 0x79;
     if a.modal.is_some() {
         if a.modal == Some(Modal::Keys) && a.key_capture.is_some() {
             keys::capture(a, vk, ctrl, shift, alt);
             return (true, None);
         }
-        if is(VK_ESCAPE) || (is(VK_RETURN) && a.modal != Some(Modal::Export)) {
+        if vk == VK_ESC_U32 || (vk == VK_RET_U32 && a.modal != Some(Modal::Export)) {
             a.modal = None;
             sync_edit(a);
             invalidate(a);
@@ -817,7 +927,7 @@ pub(super) fn on_key(a: &mut App, vk: u32, ctrl: bool, shift: bool, alt: bool) -
         }
         return (false, None);
     }
-    if is(VK_F10) {
+    if vk == VK_F10_U32 {
         return (true, Some(Deferred::OpenMenu(0)));
     }
     (false, None)
@@ -1019,6 +1129,7 @@ pub(super) fn apply_select(a: &mut App, w: W, i: usize) {
             a.s.language = i;
             i18n::set_lang(i);
             a.relayout();
+            sync_mac_menu(a);
         }
         W::UiScale => set_ui_scale(a, i),
         W::PreviewRes => {
@@ -1283,15 +1394,14 @@ pub(super) fn changed(a: &mut App) {
     timeline::clamp_vscroll(a);
     a.send_tl();
     sync_edit(a);
+    sync_mac_title(a);
     show_msg_timer(a);
     invalidate(a);
 }
 
 pub(super) fn show_msg_timer(a: &App) {
     if a.msg.is_some() {
-        unsafe {
-            SetTimer(Some(a.hwnd), TIMER_MSG, 2500, None);
-        }
+        set_timer(a.hwnd, TIMER_MSG, 2500);
     }
 }
 
@@ -1643,10 +1753,7 @@ pub(super) fn add_text_on(a: &mut App, at: Option<i64>, track: Option<usize>) {
     a.sel = vec![c.id];
     a.clips.push(c);
     changed(a);
-    unsafe {
-        let _ = SetFocus(Some(a.edit_ml));
-        SendMessageW(a.edit_ml, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
-    }
+    focus_edit(a, a.edit_ml, true);
 }
 
 /// D: select the top visible clip under the playhead.
@@ -1717,8 +1824,11 @@ pub(super) fn reset_project(a: &mut App) {
     a.pending.clear();
     a.bin_edit = None;
     a.project = None;
+    a.edits = 0;
+    a.saved_edits = 0;
     a.playhead = 0;
     a.scroll = 0;
+    sync_mac_title(a);
     a.engine().send(Cmd::Seek(0));
     changed(a);
 }
@@ -1784,9 +1894,7 @@ pub(super) fn start_import(a: &mut App, paths: Vec<PathBuf>) -> Vec<usize> {
         a.media_sel = Some(jobs[0].0);
     }
     a.loading += jobs.len();
-    unsafe {
-        SetTimer(Some(a.hwnd), TIMER_LOAD, 100, None);
-    }
+    set_timer(a.hwnd, TIMER_LOAD, 100);
     spawn_loader(a, jobs);
     invalidate(a);
     idx
@@ -1797,54 +1905,63 @@ pub(super) fn start_import(a: &mut App, paths: Vec<PathBuf>) -> Vec<usize> {
 
 
 
+#[cfg(windows)]
 pub(super) fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// Common open / save dialog. `filters`: (name, pattern) pairs.
-pub(super) fn file_dialog(owner: HWND, save: bool, title: &str, filters: &[(&str, &str)], default_name: &str, def_ext: &str, multi: bool) -> Vec<PathBuf> {
-    let mut filter: Vec<u16> = Vec::new();
-    for (n, p) in filters {
-        filter.extend(n.encode_utf16());
+pub(super) fn file_dialog(owner: WinHandle, save: bool, title: &str, filters: &[(&str, &str)], default_name: &str, def_ext: &str, multi: bool) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut filter: Vec<u16> = Vec::new();
+        for (n, p) in filters {
+            filter.extend(n.encode_utf16());
+            filter.push(0);
+            filter.extend(p.encode_utf16());
+            filter.push(0);
+        }
         filter.push(0);
-        filter.extend(p.encode_utf16());
-        filter.push(0);
+        let mut buf = vec![0u16; 65536];
+        let dn: Vec<u16> = default_name.encode_utf16().collect();
+        buf[..dn.len().min(1000)].copy_from_slice(&dn[..dn.len().min(1000)]);
+        let title_w = wide_z(title);
+        let ext_w = wide_z(def_ext);
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: HWND(owner as *mut _),
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            nFilterIndex: 1,
+            lpstrFile: PWSTR(buf.as_mut_ptr()),
+            nMaxFile: buf.len() as u32,
+            lpstrTitle: PCWSTR(title_w.as_ptr()),
+            lpstrDefExt: if def_ext.is_empty() { PCWSTR::null() } else { PCWSTR(ext_w.as_ptr()) },
+            Flags: if save {
+                OFN_OVERWRITEPROMPT | OFN_EXPLORER | OFN_NOCHANGEDIR
+            } else {
+                OFN_FILEMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR | if multi { OFN_ALLOWMULTISELECT } else { OPEN_FILENAME_FLAGS(0) }
+            },
+            ..Default::default()
+        };
+        let ok = unsafe { if save { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) } };
+        if !ok.as_bool() {
+            return Vec::new();
+        }
+        let parts: Vec<String> = buf.split(|&c| c == 0).take_while(|s| !s.is_empty()).map(String::from_utf16_lossy).collect();
+        match parts.len() {
+            0 => Vec::new(),
+            1 => vec![PathBuf::from(&parts[0])],
+            _ => parts[1..].iter().map(|f| PathBuf::from(&parts[0]).join(f)).collect(),
+        }
     }
-    filter.push(0);
-    let mut buf = vec![0u16; 65536];
-    let dn: Vec<u16> = default_name.encode_utf16().collect();
-    buf[..dn.len().min(1000)].copy_from_slice(&dn[..dn.len().min(1000)]);
-    let title_w = wide_z(title);
-    let ext_w = wide_z(def_ext);
-    let mut ofn = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: owner,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        nFilterIndex: 1,
-        lpstrFile: PWSTR(buf.as_mut_ptr()),
-        nMaxFile: buf.len() as u32,
-        lpstrTitle: PCWSTR(title_w.as_ptr()),
-        lpstrDefExt: if def_ext.is_empty() { PCWSTR::null() } else { PCWSTR(ext_w.as_ptr()) },
-        Flags: if save {
-            OFN_OVERWRITEPROMPT | OFN_EXPLORER | OFN_NOCHANGEDIR
-        } else {
-            OFN_FILEMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR | if multi { OFN_ALLOWMULTISELECT } else { OPEN_FILENAME_FLAGS(0) }
-        },
-        ..Default::default()
-    };
-    let ok = unsafe { if save { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) } };
-    if !ok.as_bool() {
-        return Vec::new();
-    }
-    let parts: Vec<String> = buf.split(|&c| c == 0).take_while(|s| !s.is_empty()).map(String::from_utf16_lossy).collect();
-    match parts.len() {
-        0 => Vec::new(),
-        1 => vec![PathBuf::from(&parts[0])],
-        _ => parts[1..].iter().map(|f| PathBuf::from(&parts[0]).join(f)).collect(),
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (owner, filters);
+        host::file_dialog(save, title, default_name, def_ext, multi)
     }
 }
 
-pub(super) fn do_import(hwnd: HWND) {
+pub(super) fn do_import(hwnd: WinHandle) {
     let paths = file_dialog(hwnd, false, t("import_title"), &[(t("f_media"), MEDIA_FILTER), (t("f_all"), "*.*")], "", "", true);
     if !paths.is_empty() {
         with_app(|a| {
@@ -1855,7 +1972,7 @@ pub(super) fn do_import(hwnd: HWND) {
     }
 }
 
-pub(super) fn do_export(hwnd: HWND) {
+pub(super) fn do_export(hwnd: WinHandle) {
     let Some((name, ok)) = with_app(|a| {
         stop(a);
         let name = a
@@ -1892,7 +2009,7 @@ pub(super) fn do_export(hwnd: HWND) {
     });
 }
 
-pub(super) fn do_save(hwnd: HWND, save_as: bool) {
+pub(super) fn do_save(hwnd: WinHandle, save_as: bool) {
     let Some((path, proj)) = with_app(|a| {
         let proj = store::Project {
             media: a.media.iter().map(|m| m.path.clone()).collect(),
@@ -1921,6 +2038,7 @@ pub(super) fn do_save(hwnd: HWND, save_as: bool) {
                 a.project = Some(path);
                 a.saved_edits = a.edits;
                 a.last_save = std::time::Instant::now();
+                sync_mac_title(a);
                 say(a, "msg_saved");
             });
         }
@@ -1949,6 +2067,7 @@ pub(super) fn autosave(a: &mut App) {
     match store::save_project(&path, &proj) {
         Ok(()) => {
             a.saved_edits = a.edits;
+            sync_mac_title(a);
             say(a, "msg_autosaved");
         }
         Err(_) => say(a, "msg_autosave_failed"),
@@ -1981,6 +2100,8 @@ pub(super) fn open_project_path(path: PathBuf) {
                 a.send_size();
                 a.msg = Some(t("msg_opened").into());
                 changed(a);
+                a.saved_edits = a.edits;
+                sync_mac_title(a);
                 zoom_fit(a);
             });
         }
@@ -1995,21 +2116,17 @@ pub(super) fn reimport_all(a: &mut App) {
         return;
     }
     a.loading += jobs.len();
-    unsafe {
-        SetTimer(Some(a.hwnd), TIMER_LOAD, 100, None);
-    }
+    set_timer(a.hwnd, TIMER_LOAD, 100);
     spawn_loader(a, jobs);
 }
 
 /// Probe, thumbnail and decode the sound of new media files on a background thread.
 pub(super) fn spawn_loader(a: &App, jobs: Vec<(usize, Arc<MediaShared>)>) {
-    let hw = a.hwnd.0 as isize;
+    let hw = a.hwnd;
     let _ = std::thread::Builder::new().name("import".into()).spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        let post = |i: usize, what: isize| unsafe {
-            let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_MEDIA_UPDATE, WPARAM(i), LPARAM(what));
+        init_thread_media();
+        let post = |i: usize, what: isize| {
+            post_app_msg(hw, WM_MEDIA_UPDATE, i, what);
         };
         // One kind of thing at a time for all files (a hard disk is slow at two): first
         // what's needed to edit, then the sound and the proxies.
@@ -2088,7 +2205,7 @@ fn load_sound(m: &MediaShared, post: &dyn Fn()) {
     m.audio_due.store(false, Ordering::Relaxed);
 }
 
-pub(super) fn do_open(hwnd: HWND) {
+pub(super) fn do_open(hwnd: WinHandle) {
     if !with_app(|a| a.clips.is_empty()).unwrap_or(true) && !confirm(hwnd, t("confirm_new")) {
         return;
     }
@@ -2098,7 +2215,7 @@ pub(super) fn do_open(hwnd: HWND) {
 }
 
 /// File > New Project: choose the format in a dialog; the project starts on Create.
-pub(super) fn do_new(_hwnd: HWND) {
+pub(super) fn do_new(_hwnd: WinHandle) {
     with_app(|a| open_seq_dialog(a, Modal::NewProject));
 }
 
@@ -2157,24 +2274,32 @@ fn apply_seq_dialog(a: &mut App) -> bool {
     import
 }
 
-/// The folder picker (Windows' own).
-pub(super) fn pick_folder(owner: HWND, start: &std::path::Path) -> Option<PathBuf> {
-    use windows::Win32::UI::Shell::*;
-    unsafe {
-        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let opts = dlg.GetOptions().ok()?;
-        dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
-        if start.exists() {
-            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&windows::core::HSTRING::from(start.as_os_str()), None) {
-                let _ = dlg.SetFolder(&item);
+/// The folder picker (native OS dialog).
+pub(super) fn pick_folder(owner: WinHandle, start: &std::path::Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::*;
+        unsafe {
+            let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dlg.GetOptions().ok()?;
+            dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+            if start.exists() {
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&windows::core::HSTRING::from(start.as_os_str()), None) {
+                    let _ = dlg.SetFolder(&item);
+                }
             }
+            dlg.Show(Some(HWND(owner as *mut _))).ok()?;
+            let item = dlg.GetResult().ok()?;
+            let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s.map(PathBuf::from)
         }
-        dlg.Show(Some(owner)).ok()?;
-        let item = dlg.GetResult().ok()?;
-        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let s = p.to_string().ok();
-        CoTaskMemFree(Some(p.0 as *const _));
-        s.map(PathBuf::from)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = owner;
+        host::pick_folder(start)
     }
 }
 
@@ -2208,6 +2333,7 @@ pub(super) fn add_recent(a: &mut App, p: &std::path::Path) {
     a.s.recent.insert(0, s);
     a.s.recent.truncate(10);
     a.s.save();
+    sync_mac_menu(a);
 }
 
 pub(super) fn open_paths(paths: Vec<PathBuf>) {

@@ -9,7 +9,6 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 use crate::media::VideoReader;
 
@@ -117,9 +116,7 @@ impl Drop for Ahead {
 }
 
 fn work(s: &(Mutex<State>, Condvar), keep: bool) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    crate::platform::init_thread_media();
     loop {
         let (w, spare) = {
             let mut st = s.0.lock().unwrap();

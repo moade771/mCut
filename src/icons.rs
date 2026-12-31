@@ -4,7 +4,9 @@
 //! and rendered at any pixel size (so they stay sharp at high DPI).
 
 use tiny_skia::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::*;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 
 use crate::ui::{radial, rgb, rgba, rrect, vgrad};
@@ -376,6 +378,7 @@ pub fn gamepad(size: u32) -> Pixmap {
 }
 
 /// Convert an icon pixmap to a Windows HICON (window / tray icon).
+#[cfg(windows)]
 pub fn to_hicon(pm: &Pixmap) -> HICON {
     unsafe {
         let (w, h) = (pm.width() as i32, pm.height() as i32);

@@ -9,7 +9,6 @@ use tiny_skia::PathBuilder;
 use super::*;
 use crate::effects::MotionAt;
 use crate::ui::{Canvas, rgb, rgba, solid};
-use windows::Win32::UI::Controls::EM_SETSEL;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Grip {
@@ -224,10 +223,7 @@ pub(super) fn down(a: &mut App, x: f32, y: f32, dbl: bool) -> bool {
         sync_edit(a);
     }
     if dbl && a.clips[ci].is_title() {
-        unsafe {
-            let _ = SetFocus(Some(a.edit_ml));
-            SendMessageW(a.edit_ml, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
-        }
+        focus_edit(a, a.edit_ml, true);
         invalidate(a);
         return false;
     }

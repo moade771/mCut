@@ -2,14 +2,21 @@
 //! (ticks, shortcut text, separators, arrow-key navigation) and hover hints.
 
 use std::time::Instant;
+#[cfg(windows)]
 use windows::Win32::Foundation::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::*;
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
+#[cfg(windows)]
 use windows::core::{PCWSTR, w};
 
 use super::*;
+use crate::platform::WinHandle;
 use crate::ui::{Align, Canvas, Font, rgb, rgba, solid};
 
 const ROW: f32 = 24.0;
@@ -35,7 +42,7 @@ pub(super) struct PopRow {
 }
 
 pub(super) struct Popup {
-    pub hwnd: HWND,
+    pub hwnd: WinHandle,
     pub kind: PopKind,
     rows: Vec<PopRow>,
     sel: Option<usize>,
@@ -45,6 +52,7 @@ pub(super) struct Popup {
     max: usize,
 }
 
+#[cfg(windows)]
 pub(super) fn register_popup_classes(hinst: HINSTANCE) -> windows::core::Result<()> {
     unsafe {
         let pc = WNDCLASSEXW {
@@ -78,16 +86,7 @@ fn visible(p: &Popup) -> usize {
 }
 
 fn text_width(a: &App, s: &str, font: Font) -> f32 {
-    unsafe {
-        let dc = CreateCompatibleDC(None);
-        let old = SelectObject(dc, a.fonts.get(font).into());
-        let w: Vec<u16> = s.encode_utf16().collect();
-        let mut sz = SIZE::default();
-        let _ = GetTextExtentPoint32W(dc, &w, &mut sz);
-        SelectObject(dc, old);
-        let _ = DeleteDC(dc);
-        sz.cx as f32 / a.scale
-    }
+    a.fonts.measure_width(font, s) / a.scale
 }
 
 /// Open a pop-up under `anchor` (logical rect in the main window).
@@ -99,50 +98,83 @@ fn open(kind: PopKind, rows: Vec<PopRow>, anchor: R, width: f32, sel: Option<usi
     let Some((hwnd, scale, rtl, lw)) = with_app(|a| (a.hwnd, a.scale, a.rtl(), a.lay.w)) else { return };
     let r = R::new(anchor.x, anchor.y, width, anchor.h);
     let x = if rtl { lw - r.x - width } else { r.x };
-    let mut pt = POINT { x: (x * scale) as i32, y: ((anchor.y + anchor.h + 1.0) * scale) as i32 };
-    let mut top = POINT { x: 0, y: (anchor.y * scale) as i32 };
-    // The screen's work area: menus are kept inside it.
-    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    unsafe {
-        let _ = ClientToScreen(hwnd, &mut pt);
-        let _ = ClientToScreen(hwnd, &mut top);
-        let _ = GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
-    }
-    let work = mi.rcWork;
-    // Drop-downs show 14 rows; menus as many as fit on the screen.
-    let fit = (((work.bottom - work.top) as f32 / scale - 12.0) / ROW).max(4.0) as usize;
-    let max = if matches!(kind, PopKind::Select(_)) { MAX_ROWS } else { 40 }.min(fit);
-    let scroll = match sel {
-        Some(s) if rows.len() > max => s.saturating_sub(max - 1).min(rows.len() - max),
-        _ => 0,
-    };
-    let h: f32 = rows.iter().skip(scroll).take(max).map(row_h).sum::<f32>() + 6.0;
-    unsafe {
-        let hinst: HINSTANCE = GetModuleHandleW(PCWSTR::null()).unwrap_or_default().into();
-        let (pw, ph) = ((width * scale) as i32, (h * scale) as i32);
-        // Near the bottom: open upwards from the anchor (or as low as fits); near the
-        // right edge: move left.
-        if pt.y + ph > work.bottom {
-            pt.y = if top.y - ph >= work.top { top.y - ph } else { (work.bottom - ph).max(work.top) };
+
+    #[cfg(windows)]
+    {
+        let mut pt = POINT { x: (x * scale) as i32, y: ((anchor.y + anchor.h + 1.0) * scale) as i32 };
+        let mut top = POINT { x: 0, y: (anchor.y * scale) as i32 };
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            let _ = ClientToScreen(HWND(hwnd as *mut _), &mut pt);
+            let _ = ClientToScreen(HWND(hwnd as *mut _), &mut top);
+            let _ = GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
         }
-        if pt.x + pw > work.right {
-            pt.x = (work.right - pw).max(work.left);
-        }
-        pt.x = pt.x.max(work.left);
-        let Ok(popup) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("mcut_popup"), w!(""), WS_POPUP, pt.x, pt.y, pw, ph, Some(hwnd), None, Some(hinst), None) else {
-            return;
+        let work = mi.rcWork;
+        let fit = (((work.bottom - work.top) as f32 / scale - 12.0) / ROW).max(4.0) as usize;
+        let max = if matches!(kind, PopKind::Select(_)) { MAX_ROWS } else { 40 }.min(fit);
+        let scroll = match sel {
+            Some(s) if rows.len() > max => s.saturating_sub(max - 1).min(rows.len() - max),
+            _ => 0,
         };
-        let rad = if th().flat { (th().radius * 2.0 * scale) as i32 } else { (8.0 * scale) as i32 };
-        if rad > 0 {
-            SetWindowRgn(popup, Some(CreateRoundRectRgn(0, 0, pw + 1, ph + 1, rad, rad)), false);
+        let h: f32 = rows.iter().skip(scroll).take(max).map(row_h).sum::<f32>() + 6.0;
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(PCWSTR::null()).unwrap_or_default().into();
+            let (pw, ph) = ((width * scale) as i32, (h * scale) as i32);
+            if pt.y + ph > work.bottom {
+                pt.y = if top.y - ph >= work.top { top.y - ph } else { (work.bottom - ph).max(work.top) };
+            }
+            if pt.x + pw > work.right {
+                pt.x = (work.right - pw).max(work.left);
+            }
+            pt.x = pt.x.max(work.left);
+            let Ok(popup) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("mcut_popup"), w!(""), WS_POPUP, pt.x, pt.y, pw, ph, Some(HWND(hwnd as *mut _)), None, Some(hinst), None) else {
+                return;
+            };
+            let rad = if th().flat { (th().radius * 2.0 * scale) as i32 } else { (8.0 * scale) as i32 };
+            if rad > 0 {
+                SetWindowRgn(popup, Some(CreateRoundRectRgn(0, 0, pw + 1, ph + 1, rad, rad)), false);
+            }
+            with_app(|a| {
+                close_tip(a);
+                a.popup = Some(Popup { hwnd: popup.0 as isize, kind, rows, sel, hover: None, scroll, max });
+                invalidate(a);
+            });
+            let _ = ShowWindow(popup, SW_SHOW);
+            let _ = SetForegroundWindow(popup);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let (mut sx, mut sy) = host::client_to_screen(hwnd, (x * scale) as i32, ((anchor.y + anchor.h + 1.0) * scale) as i32);
+        let (_, top_y) = host::client_to_screen(hwnd, 0, (anchor.y * scale) as i32);
+        let work = host::work_area(hwnd);
+        let fit = (((work.bottom - work.top) as f32 / scale - 12.0) / ROW).max(4.0) as usize;
+        let max = if matches!(kind, PopKind::Select(_)) { MAX_ROWS } else { 40 }.min(fit);
+        let scroll = match sel {
+            Some(s) if rows.len() > max => s.saturating_sub(max - 1).min(rows.len() - max),
+            _ => 0,
+        };
+        let h: f32 = rows.iter().skip(scroll).take(max).map(row_h).sum::<f32>() + 6.0;
+        let (pw, ph) = ((width * scale) as i32, (h * scale) as i32);
+        if sy + ph > work.bottom {
+            sy = if top_y - ph >= work.top { top_y - ph } else { (work.bottom - ph).max(work.top) };
+        }
+        if sx + pw > work.right {
+            sx = (work.right - pw).max(work.left);
+        }
+        sx = sx.max(work.left);
+        let rad = if th().flat { th().radius * scale } else { 6.0 * scale };
+        let popup = host::create_popup(hwnd, sx, sy, pw, ph, rad);
+        if popup == 0 {
+            return;
         }
         with_app(|a| {
             close_tip(a);
             a.popup = Some(Popup { hwnd: popup, kind, rows, sel, hover: None, scroll, max });
             invalidate(a);
         });
-        let _ = ShowWindow(popup, SW_SHOW);
-        let _ = SetForegroundWindow(popup);
+        host::invalidate(popup);
     }
 }
 
@@ -221,7 +253,7 @@ fn shortcut(a: &App, c: Command, fixed: &str) -> String {
 }
 
 pub(super) fn close_popup() {
-    let h = with_app(|a| {
+    let pair = with_app(|a| {
         schedule_tip(a, None);
         let p = a.popup.take()?;
         a.popup_closed = Some((p.kind, Instant::now()));
@@ -229,12 +261,18 @@ pub(super) fn close_popup() {
             a.hover = None;
         }
         invalidate(a);
-        Some(p.hwnd)
+        Some((a.hwnd, p.hwnd))
     })
     .flatten();
-    if let Some(h) = h {
+    if let Some((parent, h)) = pair {
+        #[cfg(windows)]
         unsafe {
-            let _ = DestroyWindow(h);
+            let _ = parent;
+            let _ = DestroyWindow(HWND(h as *mut _));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            host::destroy_popup(parent, h);
         }
     }
 }
@@ -265,84 +303,89 @@ fn choose(i: usize) {
     }
 }
 
+fn render_popup_surface(a: &App, dw: u32, dh: u32) -> Option<Surface> {
+    let p = a.popup.as_ref()?;
+    let mut sf = Surface::new(dw, dh)?;
+    let s = a.scale;
+    let (w, h) = (dw as f32 / s, dh as f32 / s);
+    let sdc = sf.dc;
+    let th = th();
+    let menu = matches!(p.kind, PopKind::Menu(_) | PopKind::Context);
+    {
+        let mut cv = Canvas::new(sf.pixmap(), s, w, a.rtl());
+        cv.popup_bg_rounded(w, h);
+        let mut y = 3.0;
+        for i in p.scroll..p.scroll + visible(p) {
+            let row = &p.rows[i];
+            let rh = row_h(row);
+            if row.sep {
+                cv.rect(R::new(8.0, y + 4.0, w - 16.0, 1.0), &solid(rgba(128, 128, 140, 110)));
+                y += rh;
+                continue;
+            }
+            let r = R::new(3.0, y, w - 6.0, rh);
+            let hl = p.hover == Some(i) && row.enabled;
+            let selected = p.sel == Some(i);
+            if hl {
+                cv.selection(r, true);
+            } else if selected {
+                cv.selection(r, false);
+            }
+            let on = hl || (selected && !th.flat);
+            let col = if !row.enabled {
+                th.dim
+            } else if on {
+                if th.flat { th.on_sel } else { ui::ON_SELECTION }
+            } else {
+                th.text
+            };
+            let tx = if menu { 28.0 } else { 8.0 };
+            if row.check == Some(true) {
+                let mut pb = tiny_skia::PathBuilder::new();
+                let (cx, cy) = (r.x + 12.0, r.y + rh / 2.0);
+                pb.move_to(cx - 4.5, cy);
+                pb.line_to(cx - 1.5, cy + 3.5);
+                pb.line_to(cx + 4.5, cy - 4.0);
+                let c = if on && th.on_sel == 0 { rgb(0, 0, 0) } else if on || th.dark { rgb(240, 240, 245) } else { rgb(30, 30, 36) };
+                cv.stroke(&pb.finish(), &solid(c), 1.8);
+            }
+            let font = if selected && !menu { Font::Bold } else { Font::Normal };
+            cv.text(R::new(r.x + tx, r.y, r.w - tx - 8.0, rh), row.label.clone(), col, font, Align::Left, on && !th.flat);
+            if !row.right.is_empty() {
+                cv.text(R::new(r.x + 8.0, r.y, r.w - 18.0, rh), row.right.clone(), if on { col } else { th.dim }, Font::Normal, Align::Right, false);
+            }
+            y += rh;
+        }
+        if p.rows.len() > p.max {
+            let frac = p.max as f32 / p.rows.len() as f32;
+            let thh = (h - 6.0) * frac;
+            let ty = 3.0 + (h - 6.0 - thh) * (p.scroll as f32 / (p.rows.len() - p.max) as f32);
+            cv.fill(&ui::rrect(w - 6.0, ty, 3.0, thh, 1.5), &solid(rgba(128, 160, 200, 160)));
+        }
+        cv.flush_text(sdc, &a.fonts);
+    }
+    Some(sf)
+}
+
+#[cfg(windows)]
 fn paint_popup(hwnd: HWND, hdc: HDC) {
     with_app(|a| {
-        let Some(p) = a.popup.as_ref() else { return };
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(hwnd, &mut rc);
         }
         let (dw, dh) = (rc.right.max(1) as u32, rc.bottom.max(1) as u32);
-        let Some(mut sf) = Surface::new(dw, dh) else { return };
-        let s = a.scale;
-        let (w, h) = (dw as f32 / s, dh as f32 / s);
-        let sdc = sf.dc;
-        let th = th();
-        let menu = matches!(p.kind, PopKind::Menu(_) | PopKind::Context);
-        {
-            let mut cv = Canvas::new(sf.pixmap(), s, w, a.rtl());
-            cv.popup_bg_rounded(w, h);
-            let mut y = 3.0;
-            for i in p.scroll..p.scroll + visible(p) {
-                let row = &p.rows[i];
-                let rh = row_h(row);
-                if row.sep {
-                    cv.rect(R::new(8.0, y + 4.0, w - 16.0, 1.0), &solid(rgba(128, 128, 140, 110)));
-                    y += rh;
-                    continue;
-                }
-                let r = R::new(3.0, y, w - 6.0, rh);
-                let hl = p.hover == Some(i) && row.enabled;
-                let selected = p.sel == Some(i);
-                if hl {
-                    cv.selection(r, true);
-                } else if selected {
-                    cv.selection(r, false);
-                }
-                let on = hl || (selected && !th.flat);
-                let col = if !row.enabled {
-                    th.dim
-                } else if on {
-                    if th.flat { th.on_sel } else { ui::ON_SELECTION }
-                } else {
-                    th.text
-                };
-                let tx = if menu { 28.0 } else { 8.0 };
-                if row.check == Some(true) {
-                    let mut pb = tiny_skia::PathBuilder::new();
-                    let (cx, cy) = (r.x + 12.0, r.y + rh / 2.0);
-                    pb.move_to(cx - 4.5, cy);
-                    pb.line_to(cx - 1.5, cy + 3.5);
-                    pb.line_to(cx + 4.5, cy - 4.0);
-                    let c = if on && th.on_sel == 0 { rgb(0, 0, 0) } else if on || th.dark { rgb(240, 240, 245) } else { rgb(30, 30, 36) };
-                    cv.stroke(&pb.finish(), &solid(c), 1.8);
-                }
-                let font = if selected && !menu { Font::Bold } else { Font::Normal };
-                cv.text(R::new(r.x + tx, r.y, r.w - tx - 8.0, rh), row.label.clone(), col, font, Align::Left, on && !th.flat);
-                if !row.right.is_empty() {
-                    cv.text(R::new(r.x + 8.0, r.y, r.w - 18.0, rh), row.right.clone(), if on { col } else { th.dim }, Font::Normal, Align::Right, false);
-                }
-                y += rh;
-            }
-            if p.rows.len() > p.max {
-                let frac = p.max as f32 / p.rows.len() as f32;
-                let thh = (h - 6.0) * frac;
-                let ty = 3.0 + (h - 6.0 - thh) * (p.scroll as f32 / (p.rows.len() - p.max) as f32);
-                cv.fill(&ui::rrect(w - 6.0, ty, 3.0, thh, 1.5), &solid(rgba(128, 160, 200, 160)));
-            }
-            cv.flush_text(sdc, &a.fonts);
-        }
+        let Some(sf) = render_popup_surface(a, dw, dh) else { return };
         unsafe {
-            let _ = BitBlt(hdc, 0, 0, dw as i32, dh as i32, Some(sdc), 0, 0, SRCCOPY);
+            let _ = BitBlt(hdc, 0, 0, dw as i32, dh as i32, Some(sf.dc), 0, 0, SRCCOPY);
         }
     });
 }
 
-fn row_at(lp: LPARAM) -> Option<usize> {
-    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
+fn row_at_y(y_px: f32) -> Option<usize> {
     with_app(|a| {
         let p = a.popup.as_ref()?;
-        let y = y / a.scale;
+        let y = y_px / a.scale;
         let mut top = 3.0;
         for i in p.scroll..p.scroll + visible(p) {
             let h = row_h(&p.rows[i]);
@@ -375,11 +418,84 @@ fn step_hover(a: &mut App, d: i32) {
     } else if i >= p.scroll + p.max {
         p.scroll = i + 1 - p.max;
     }
-    unsafe {
-        let _ = InvalidateRect(Some(p.hwnd), None, false);
+    invalidate_win(p.hwnd);
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn on_popup_event_mac(hwnd: WinHandle, ev: u32, wp: usize, lp: isize) {
+    match ev {
+        host::EV_PAINT => {
+            with_app(|a| {
+                let (dw, dh) = host::client_size(hwnd);
+                if let Some(mut sf) = render_popup_surface(a, dw, dh) {
+                    host::present(hwnd, sf.bytes(), dw, dh);
+                }
+            });
+        }
+        host::EV_MOUSEMOVE => {
+            let y = ((lp >> 16) & 0xFFFF) as i16 as f32;
+            let r = row_at_y(y);
+            with_app(|a| {
+                if let Some(p) = a.popup.as_mut() {
+                    if p.hover != r {
+                        p.hover = r;
+                        invalidate_win(hwnd);
+                    }
+                }
+            });
+        }
+        host::EV_WHEEL => {
+            let delta = ((wp >> 16) & 0xFFFF) as i16;
+            with_app(|a| {
+                if let Some(p) = a.popup.as_mut() {
+                    let max = p.rows.len().saturating_sub(p.max);
+                    p.scroll = if delta > 0 { p.scroll.saturating_sub(3) } else { (p.scroll + 3).min(max) };
+                    invalidate_win(hwnd);
+                }
+            });
+        }
+        host::EV_LBUTTONUP => {
+            let y = ((lp >> 16) & 0xFFFF) as i16 as f32;
+            if let Some(i) = row_at_y(y) {
+                choose(i);
+            }
+        }
+        host::EV_KEYDOWN => {
+            let vk = wp as u16;
+            if vk == 0x1B {
+                close_popup();
+            } else if vk == 0x28 || vk == 0x26 {
+                with_app(|a| step_hover(a, if vk == 0x28 { 1 } else { -1 }));
+            } else if vk == 0x0D || vk == 0x20 {
+                if let Some(i) = with_app(|a| a.popup.as_ref().and_then(|p| p.hover)).flatten() {
+                    choose(i);
+                }
+            } else if vk == 0x25 || vk == 0x27 {
+                let next = with_app(|a| match a.popup.as_ref().map(|p| p.kind) {
+                    Some(PopKind::Menu(m)) => {
+                        let n = MENUS.len();
+                        let fwd = (vk == 0x27) != a.rtl();
+                        Some(if fwd { (m + 1) % n } else { (m + n - 1) % n })
+                    }
+                    _ => None,
+                })
+                .flatten();
+                if let Some(m) = next {
+                    close_popup();
+                    with_app(|a| a.popup_closed = None);
+                    open_menu(m);
+                    with_app(|a| step_hover(a, 1));
+                }
+            }
+        }
+        host::EV_DEACTIVATE => {
+            close_popup();
+        }
+        _ => {}
     }
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => {
@@ -393,7 +509,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEMOVE => {
-            let r = row_at(lp);
+            let r = row_at_y(((lp.0 >> 16) & 0xFFFF) as i16 as f32);
             with_app(|a| {
                 if let Some(p) = a.popup.as_mut() {
                     if p.hover != r {
@@ -420,7 +536,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if let Some(i) = row_at(lp) {
+            if let Some(i) = row_at_y(((lp.0 >> 16) & 0xFFFF) as i16 as f32) {
                 choose(i);
             }
             LRESULT(0)
@@ -466,8 +582,13 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 
 pub(super) fn close_tip(a: &mut App) {
     if let Some(h) = a.tip {
+        #[cfg(windows)]
         unsafe {
-            let _ = ShowWindow(h, SW_HIDE);
+            let _ = ShowWindow(HWND(h as *mut _), SW_HIDE);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            host::hide_tip(h);
         }
     }
     a.tip_key = None;
@@ -479,19 +600,15 @@ pub(super) fn schedule_tip(a: &mut App, key: Option<W>) {
     }
     close_tip(a);
     a.tip_pending = key;
-    unsafe {
-        if key.is_some() {
-            SetTimer(Some(a.hwnd), TIMER_TIP, 550, None);
-        } else {
-            let _ = KillTimer(Some(a.hwnd), TIMER_TIP);
-        }
+    if key.is_some() {
+        set_timer(a.hwnd, TIMER_TIP, 550);
+    } else {
+        kill_timer(a.hwnd, TIMER_TIP);
     }
 }
 
 pub(super) fn fire_tip(a: &mut App) {
-    unsafe {
-        let _ = KillTimer(Some(a.hwnd), TIMER_TIP);
-    }
+    kill_timer(a.hwnd, TIMER_TIP);
     let Some(w) = a.tip_pending.take() else { return };
     if a.popup.is_some() || a.drag.is_some() {
         return;
@@ -503,6 +620,7 @@ pub(super) fn fire_tip(a: &mut App) {
 
 fn show_tip(a: &mut App, key: W, text: &str) {
     let s = a.scale;
+    #[cfg(windows)]
     unsafe {
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mdc = CreateCompatibleDC(None);
@@ -541,9 +659,9 @@ fn show_tip(a: &mut App, key: W, text: &str) {
             ) else {
                 return;
             };
-            a.tip = Some(h);
+            a.tip = Some(h.0 as isize);
         }
-        let hwnd = a.tip.unwrap();
+        let hwnd = HWND(a.tip.unwrap() as *mut _);
         let Some(mut sf) = Surface::new(dw, dh) else { return };
         let sdc = sf.dc;
         let th = th();
@@ -556,7 +674,6 @@ fn show_tip(a: &mut App, key: W, text: &str) {
             cv.flush_text(sdc, &a.fonts);
         }
         {
-            // GDI text leaves alpha at 0; the box is opaque, so restore it.
             let mut pm = sf.pixmap();
             for px in pm.data_mut().chunks_exact_mut(4) {
                 if px[3] == 0 && (px[0] | px[1] | px[2]) != 0 {
@@ -572,9 +689,51 @@ fn show_tip(a: &mut App, key: W, text: &str) {
         ReleaseDC(None, screen);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mac_text = text
+            .replace("Ctrl+Shift+", "Cmd+Shift+")
+            .replace("Ctrl+", "Cmd+")
+            .replace("Strg+Umschalt+", "Cmd+Shift+")
+            .replace("Strg+", "Cmd+")
+            .replace("Alt+", "Opt+");
+        let text = mac_text.as_str();
+        let th_px = host::measure_wrapped_height(a.fonts.get(Font::Normal), text, (TIP_W - 22.0) * s);
+        let lh = (th_px / s) + 20.0;
+        let (dw, dh) = ((TIP_W * s).ceil().max(1.0) as u32, (lh * s).ceil().max(1.0) as u32);
+        let (mut px, mut py) = host::cursor_pos();
+        px += (14.0 * s) as i32;
+        py += (22.0 * s) as i32;
+        let wk = host::work_area(a.hwnd);
+        px = px.min(wk.right - dw as i32).max(wk.left);
+        py = py.min(wk.bottom - dh as i32).max(wk.top);
+        if a.tip.is_none() {
+            let h = host::create_tip();
+            if h == 0 {
+                return;
+            }
+            a.tip = Some(h);
+        }
+        let tip_h = a.tip.unwrap();
+        let Some(mut sf) = Surface::new(dw, dh) else { return };
+        let sdc = sf.dc;
+        let th = th();
+        {
+            let mut cv = Canvas::new(sf.pixmap(), s, TIP_W, a.rtl());
+            let shape = ui::rrect(0.5, 0.5, TIP_W - 1.0, lh - 1.0, 6.0);
+            cv.fill(&shape, &solid(rgb(0, 0, 0)));
+            cv.popup_bg_rounded(TIP_W, lh);
+            cv.text_wrap(R::new(11.0, 9.0, TIP_W - 22.0, lh - 14.0), text, th.text, Font::Normal);
+            cv.flush_text(sdc, &a.fonts);
+        }
+        host::show_tip(tip_h, px, py, sf.bytes(), dw, dh);
+    }
+
     a.tip_key = Some(key);
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }

@@ -1,3 +1,5 @@
 target/
 dist/
 /mcut.exe
+/mcut
+.DS_Store

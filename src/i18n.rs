@@ -22,16 +22,9 @@ pub fn rtl() -> bool {
     lang() == AR
 }
 
-/// Windows display language -> our language index (falls back to English).
+/// OS display language -> our language index (falls back to English).
 pub fn system_lang() -> usize {
-    let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3FF;
-    match id {
-        0x0C => 1,
-        0x01 => 2,
-        0x0A => 3,
-        0x07 => 4,
-        _ => 0,
-    }
+    crate::platform::system_lang()
 }
 
 pub fn t(key: &str) -> &'static str {

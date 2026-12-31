@@ -6,13 +6,13 @@
 //! left and right of the monitor, left and right of the timeline. Drag a tab to another
 //! zone to move it; a zone with no panels disappears.
 
-use windows::Win32::Foundation::SIZE;
-use windows::Win32::Graphics::Gdi::*;
-
 use super::*;
 use crate::store::Settings;
 use crate::ui::Font;
 
+#[cfg(target_os = "macos")]
+pub(super) const MENU_H: f32 = 0.0;
+#[cfg(not(target_os = "macos"))]
 pub(super) const MENU_H: f32 = 24.0;
 pub(super) const STATUS_H: f32 = 22.0;
 pub(super) const GAP: f32 = 4.0;
@@ -266,19 +266,10 @@ pub(super) fn drop_zones(a: &App) -> Vec<(usize, R)> {
 pub(super) fn measure_menus(a: &App) -> Vec<(f32, f32)> {
     let mut v = Vec::new();
     let mut x = 6.0;
-    unsafe {
-        let dc = CreateCompatibleDC(None);
-        let old = SelectObject(dc, a.fonts.get(Font::Normal).into());
-        for (key, _) in MENUS.iter() {
-            let w: Vec<u16> = t(key).encode_utf16().collect();
-            let mut sz = SIZE::default();
-            let _ = GetTextExtentPoint32W(dc, &w, &mut sz);
-            let tw = sz.cx as f32 / a.scale + 20.0;
-            v.push((x, tw));
-            x += tw;
-        }
-        SelectObject(dc, old);
-        let _ = DeleteDC(dc);
+    for (key, _) in MENUS.iter() {
+        let tw = a.fonts.measure_width(Font::Normal, t(key)) / a.scale + 20.0;
+        v.push((x, tw));
+        x += tw;
     }
     v
 }
@@ -498,11 +489,18 @@ fn update_label() -> Option<String> {
 pub(super) fn main_items(a: &App) -> Vec<Item> {
     let mut v = Vec::new();
     let l = &a.lay;
-    for (i, (x, w)) in a.menu_x.iter().enumerate() {
-        v.push(it(W::Menu(i), R::new(*x, 0.0, *w, MENU_H), Kind::Menu, t(MENUS[i].0)));
+    if MENU_H > 0.0 {
+        for (i, (x, w)) in a.menu_x.iter().enumerate() {
+            v.push(it(W::Menu(i), R::new(*x, 0.0, *w, MENU_H), Kind::Menu, t(MENUS[i].0)));
+        }
     }
     if let Some(s) = update_label() {
-        v.push(it(W::Update, R::new(l.w - 158.0, 3.0, 150.0, MENU_H - 6.0), Kind::Accent, s));
+        let ur = if MENU_H > 0.0 {
+            R::new(l.w - 158.0, 3.0, 150.0, MENU_H - 6.0)
+        } else {
+            R::new(l.w - 158.0, l.status.y + 2.0, 150.0, STATUS_H - 4.0)
+        };
+        v.push(it(W::Update, ur, Kind::Accent, s));
     }
     // dock zones: a tab per panel
     for z in 0..4 {

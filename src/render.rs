@@ -6,17 +6,17 @@
 use anyhow::Context;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::*;
-
-use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 
 use crate::ahead::{Ahead, Want};
 use crate::back::{Back, Kept};
 use crate::effects::{FxDef, FxKind, MotionAt};
-use crate::gpu::{Adjust, Dst, PAD0, PAD1, Painter, Tex, rect_quad};
+use crate::gpu::{Adjust, Dst, PAD0, PAD1, Painter, Tex, TexView, rect_quad};
 use crate::media::{MediaKind, RATE, VideoReader};
 use crate::model::{Clip, HNS, Timeline, VLayer};
 use crate::proxy::{PART, Piece};
+#[cfg(windows)]
 use crate::ui::{Surface, colorref};
 
 pub type Lut = [u8; 256];
@@ -165,10 +165,43 @@ impl StyleAt {
 /// (from a distance map, so it's smooth at any width), the shadow (shifted and blurred)
 /// and the background box itself, and puts them together with real transparency, for
 /// the CPU path or as a GPU texture.
+#[cfg(windows)]
 #[derive(Default)]
 struct TitleMaker {
     sf: Option<Surface>,
     fonts: Vec<((i32, bool, bool, bool, String), HFONT)>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct TitleMaker {
+    buf: Vec<u8>,
+    bw: u32,
+    bh: u32,
+    fonts: Vec<((i32, bool, bool, bool, String), *mut std::ffi::c_void)>,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for TitleMaker {}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn mcut_ct_font_new(family: *const std::ffi::c_char, px: f32, weight: i32, italic: bool) -> *mut std::ffi::c_void;
+    fn mcut_ct_font_release(font: *mut std::ffi::c_void);
+    fn mcut_ct_font_metrics(font: *mut std::ffi::c_void, asc: *mut f32, desc: *mut f32, height: *mut f32);
+    fn mcut_ct_measure_width(font: *mut std::ffi::c_void, utf8: *const std::ffi::c_char, len: usize, tracking: f32) -> f32;
+    fn mcut_ct_draw_title_line(
+        buf: *mut u8,
+        buf_w: u32,
+        buf_h: u32,
+        font: *mut std::ffi::c_void,
+        utf8: *const std::ffi::c_char,
+        len: usize,
+        x: i32,
+        y_top: i32,
+        tracking: f32,
+        underline: bool,
+    );
 }
 
 const FAR: f32 = 1.0e10;
@@ -286,6 +319,7 @@ fn blur3(a: &mut [f32], w: usize, h: usize, r: usize) {
     }
 }
 
+#[cfg(windows)]
 impl TitleMaker {
     fn font(&mut self, px: i32, st: &StyleAt) -> HFONT {
         let key = (px, st.bold, st.italic, st.underline, st.font.clone());
@@ -494,12 +528,222 @@ impl TitleMaker {
     }
 }
 
+#[cfg(windows)]
 impl Drop for TitleMaker {
     fn drop(&mut self) {
         for (_, f) in self.fonts.drain(..) {
             unsafe {
                 let _ = DeleteObject(f.into());
             }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl TitleMaker {
+    fn font(&mut self, px: i32, st: &StyleAt) -> *mut std::ffi::c_void {
+        let key = (px, st.bold, st.italic, st.underline, st.font.clone());
+        if let Some((_, f)) = self.fonts.iter().find(|(k, _)| *k == key) {
+            return *f;
+        }
+        if self.fonts.len() > 24 {
+            for (_, f) in self.fonts.drain(..) {
+                unsafe { mcut_ct_font_release(f) };
+            }
+        }
+        let fam = std::ffi::CString::new(st.font.as_str()).unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
+        let f = unsafe { mcut_ct_font_new(fam.as_ptr(), px as f32, if st.bold { 700 } else { 400 }, st.italic) };
+        self.fonts.push((key, f));
+        f
+    }
+
+    fn make(&mut self, text: &str, st: &StyleAt, pos: u8, w: u32, h: u32) -> Option<TitleBmp> {
+        let need = (w as usize) * (h as usize) * 4;
+        if self.bw != w || self.bh != h || self.buf.len() != need {
+            self.buf.resize(need, 0);
+            self.bw = w;
+            self.bh = h;
+        }
+        self.buf.fill(0);
+        let k = h as f32 / 1080.0;
+        let px = (st.size * k).round().max(4.0) as i32;
+        let font = self.font(px, st);
+        if font.is_null() {
+            return None;
+        }
+        let (wi, hi) = (w as i32, h as i32);
+        let margin = wi / 16;
+        let maxw = (wi - 2 * margin).max(16);
+        let tracking = st.tracking * k;
+
+        let width = |s: &str| -> i32 {
+            if s.is_empty() {
+                return 0;
+            }
+            unsafe { mcut_ct_measure_width(font, s.as_ptr() as *const std::ffi::c_char, s.len(), tracking).round() as i32 }
+        };
+
+        let mut lines: Vec<(String, i32)> = Vec::new();
+        for para in text.replace('\r', "").split('\n') {
+            let mut cur = String::new();
+            for word in para.split(' ') {
+                let mut cand = cur.clone();
+                if !cand.is_empty() {
+                    cand.push(' ');
+                }
+                cand.push_str(word);
+                if !cur.is_empty() && width(&cand) > maxw {
+                    let wdt = width(&cur);
+                    lines.push((std::mem::take(&mut cur), wdt));
+                    cur = word.to_string();
+                } else {
+                    cur = cand;
+                }
+            }
+            let wdt = width(&cur);
+            lines.push((cur, wdt));
+        }
+        if lines.iter().all(|(l, _)| l.is_empty()) {
+            return None;
+        }
+
+        let (mut asc, mut desc, mut mh) = (0.0f32, 0.0f32, 0.0f32);
+        unsafe { mcut_ct_font_metrics(font, &mut asc, &mut desc, &mut mh) };
+        let asc_h = mh.round().max(px as f32) as i32;
+        let line_h = (asc_h as f32 * st.leading / 100.0).round() as i32;
+        let block_h = line_h * (lines.len() as i32 - 1) + asc_h;
+        let y0 = match pos {
+            0 => hi * 8 / 100,
+            1 => (hi - block_h) / 2,
+            _ => hi - hi * 10 / 100 - block_h,
+        };
+
+        for (i, (l, lw)) in lines.iter().enumerate() {
+            let x = match st.align {
+                0 => margin,
+                2 => wi - margin - lw,
+                _ => (wi - lw) / 2,
+            };
+            if !l.is_empty() {
+                unsafe {
+                    mcut_ct_draw_title_line(
+                        self.buf.as_mut_ptr(),
+                        w,
+                        h,
+                        font,
+                        l.as_ptr() as *const std::ffi::c_char,
+                        l.len(),
+                        x,
+                        y0 + i as i32 * line_h,
+                        tracking,
+                        st.underline,
+                    );
+                }
+            }
+        }
+
+        let (tx0, tx1) = lines
+            .iter()
+            .map(|(_, lw)| match st.align {
+                0 => (margin, margin + lw),
+                2 => (wi - margin - lw, wi - margin),
+                _ => ((wi - lw) / 2, (wi + lw) / 2),
+            })
+            .fold((wi, 0), |(a, b), (c, d)| (a.min(c), b.max(d)));
+        let (ty0, ty1) = (y0, y0 + block_h);
+        let o = st.outline.map_or(0.0, |(ow, _)| ow * k);
+        let sh = st.shadow.map_or(0.0, |(_, _, d, _, b)| (d + b * 2.0) * k);
+        let bp = st.bg.map_or(0.0, |(_, _, p, _)| p * k);
+        let grow = (o.max(bp) + sh + 4.0).ceil() as i32 + (st.italic as i32) * px / 4;
+        let (rx0, ry0) = ((tx0 - grow).max(0), (ty0 - grow).max(0));
+        let (rx1, ry1) = ((tx1 + grow).min(wi), (ty1 + grow).min(hi));
+        let (rw, rh) = ((rx1 - rx0).max(1) as usize, (ry1 - ry0).max(1) as usize);
+        let bytes = &self.buf;
+        let mut m = vec![0u8; rw * rh];
+        for y in 0..rh {
+            for x in 0..rw {
+                m[y * rw + x] = bytes[(((ry0 as usize + y) * w as usize) + rx0 as usize + x) * 4 + 1];
+            }
+        }
+        let mf: Vec<f32> = m.iter().map(|v| *v as f32 / 255.0).collect();
+        let outline: Option<Vec<f32>> = (o > 0.0).then(|| {
+            let dist = distance_map(&m, rw, rh);
+            dist.iter().zip(&mf).map(|(d, a)| (o + 0.5 - d).clamp(0.0, 1.0).max(*a)).collect()
+        });
+        let shape: Vec<f32> = match &outline {
+            Some(ol) => ol.clone(),
+            None => mf.clone(),
+        };
+        let shadow: Option<Vec<f32>> = st.shadow.map(|(_, op, d, ang, b)| {
+            let (sn, cs) = (ang.to_radians() - std::f32::consts::FRAC_PI_2).sin_cos();
+            let (dx, dy) = ((cs * d * k).round() as i32, (sn * d * k).round() as i32);
+            let mut s = vec![0f32; rw * rh];
+            for y in 0..rh as i32 {
+                let sy = y - dy;
+                if sy < 0 || sy >= rh as i32 {
+                    continue;
+                }
+                for x in 0..rw as i32 {
+                    let sx = x - dx;
+                    if sx >= 0 && sx < rw as i32 {
+                        s[(y as usize) * rw + x as usize] = shape[(sy as usize) * rw + sx as usize];
+                    }
+                }
+            }
+            blur3(&mut s, rw, rh, (b * k / 2.0).round() as usize);
+            s.iter_mut().for_each(|v| *v *= op);
+            s
+        });
+        let bg: Option<Vec<f32>> = st.bg.map(|(_, op, p, r)| {
+            let (cx, cy) = ((tx0 + tx1) as f32 / 2.0 - rx0 as f32, (ty0 + ty1) as f32 / 2.0 - ry0 as f32);
+            let (hx, hy) = ((tx1 - tx0) as f32 / 2.0 + p * k, (ty1 - ty0) as f32 / 2.0 + p * k);
+            let rr = (r * k).min(hx).min(hy);
+            let mut b = vec![0f32; rw * rh];
+            for y in 0..rh {
+                for x in 0..rw {
+                    let (qx, qy) = ((x as f32 + 0.5 - cx).abs() - hx + rr, (y as f32 + 0.5 - cy).abs() - hy + rr);
+                    let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rr;
+                    b[y * rw + x] = (0.5 - d).clamp(0.0, 1.0) * op;
+                }
+            }
+            b
+        });
+        let mut out = vec![0f32; rw * rh * 4];
+        let mut over = |col: u32, a: &[f32]| {
+            let c = [(col & 0xFF) as f32 / 255.0, ((col >> 8) & 0xFF) as f32 / 255.0, ((col >> 16) & 0xFF) as f32 / 255.0];
+            for (i, av) in a.iter().enumerate() {
+                if *av <= 0.0 {
+                    continue;
+                }
+                let o4 = &mut out[i * 4..i * 4 + 4];
+                for ch in 0..3 {
+                    o4[ch] = c[ch] * av + o4[ch] * (1.0 - av);
+                }
+                o4[3] = av + o4[3] * (1.0 - av);
+            }
+        };
+        if let (Some((col, ..)), Some(b)) = (st.bg, &bg) {
+            over(col, b);
+        }
+        if let (Some((col, ..)), Some(s)) = (st.shadow, &shadow) {
+            over(col, s);
+        }
+        if let (Some((_, col)), Some(ol)) = (st.outline, &outline) {
+            over(col, ol);
+        }
+        over(st.color, &mf);
+        let data: Vec<u8> = out.iter().map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8).collect();
+        let bpi = bp.round() as i32;
+        let block = (tx0 - bpi, ty0 - bpi, tx1 - tx0 + 2 * bpi, ty1 - ty0 + 2 * bpi);
+        Some(TitleBmp { x: rx0, y: ry0, w: rw as u32, h: rh as u32, data, block })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for TitleMaker {
+    fn drop(&mut self) {
+        for (_, f) in self.fonts.drain(..) {
+            unsafe { mcut_ct_font_release(f) };
         }
     }
 }
@@ -1212,7 +1456,7 @@ struct GpuCtx<'a> {
 
 impl GpuCtx<'_> {
     /// The picture's source as a texture view.
-    fn source(&mut self, p: &Painter, src: Src) -> anyhow::Result<Option<ID3D11ShaderResourceView>> {
+    fn source(&mut self, p: &Painter, src: Src) -> anyhow::Result<Option<TexView>> {
         Ok(match src {
             Src::Adjust => p.out_view(),
             Src::Gen(_) => None,
@@ -1370,7 +1614,7 @@ fn fx_margin(pic: &Pic, rect: (i32, i32, i32, i32), w: u32, h: u32) -> (u32, u32
 /// Run a layer's effects on a canvas with a `px` x `py` margin around the frame, then
 /// draw it with Motion.
 #[allow(clippy::too_many_arguments)]
-fn padded_fx(p: &mut Painter, pic: &Pic, srv: &ID3D11ShaderResourceView, rect: (i32, i32, i32, i32), adj: Adjust, px: u32, py: u32, blend: u8, dst: Dst) -> anyhow::Result<()> {
+fn padded_fx(p: &mut Painter, pic: &Pic, srv: &TexView, rect: (i32, i32, i32, i32), adj: Adjust, px: u32, py: u32, blend: u8, dst: Dst) -> anyhow::Result<()> {
     let (w, h) = (p.w, p.h);
     p.set_pad(px, py);
     p.clear_scratch(PAD0)?;
@@ -2271,9 +2515,7 @@ mod tests {
     /// pictures must match, in BGRA and in NV12.
     #[test]
     fn gpu_matches_cpu() {
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-        }
+        crate::platform::init_thread_media();
         let Some(_) = crate::media::gpu_device() else {
             println!("no GPU: skipped");
             return;
@@ -2338,9 +2580,7 @@ second line".into();
     }
 
     fn com() -> bool {
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-        }
+        crate::platform::init_thread_media();
         crate::media::gpu_device().is_some()
     }
 

@@ -3,8 +3,6 @@
 //! reads them, one frame per clip, and waits while the preview plays.
 
 use std::sync::{Arc, Condvar, Mutex};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
 
 use crate::media::{Frame, VideoReader, fit};
 use crate::model::MediaShared;
@@ -63,10 +61,8 @@ impl Heads {
 }
 
 fn work(s: &(Mutex<State>, Condvar), ready: &dyn Fn()) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-    }
+    crate::platform::init_thread_media();
+    crate::platform::set_thread_low_priority();
     // The file read last stays open while there's more to do.
     let mut open: Option<(std::path::PathBuf, VideoReader)> = None;
     loop {

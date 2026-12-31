@@ -9,7 +9,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 use crate::gpu::{Tex, copy_slice};
 use crate::media::{Frame, VideoReader};
@@ -199,9 +198,7 @@ impl Drop for Back {
 }
 
 fn work(s: &(Mutex<State>, Condvar), keep: bool) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    crate::platform::init_thread_media();
     let mut readers: Vec<(PathBuf, (u32, u32), VideoReader)> = Vec::new();
     loop {
         let (path, size, target) = {
@@ -300,9 +297,15 @@ fn put(s: &(Mutex<State>, Condvar), path: &Path, size: (u32, u32), x: Shot, cap:
 fn picture(r: &VideoReader) -> Option<Kept> {
     if let Some((tex, sub)) = r.gpu_texture() {
         let mut slot = None;
+        #[cfg(windows)]
         unsafe {
             let dev = tex.GetDevice().ok()?;
             copy_slice(&dev, &dev.GetImmediateContext().ok()?, &mut slot, &tex, sub).ok()?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let dev = crate::gpu::default_device()?;
+            copy_slice(&dev, &mut slot, &tex, sub).ok()?;
         }
         return slot.map(|t| Kept::Tex(Arc::new(t)));
     }

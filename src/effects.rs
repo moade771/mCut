@@ -713,9 +713,9 @@ fn reg() -> &'static RwLock<Registry> {
     })
 }
 
-/// `%APPDATA%\mCut\effects`.
+/// User effects folder (`%APPDATA%\mCut\effects` on Windows, `~/Library/Application Support/mCut/effects` on macOS).
 pub fn folder() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("mCut").join("effects"))
+    crate::platform::app_support_dir().map(|d| d.join("effects"))
 }
 
 fn scan(dir: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {

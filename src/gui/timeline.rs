@@ -1186,15 +1186,11 @@ pub(super) fn drag_move(a: &mut App, x: f32, y: f32) {
             if dx.abs() >= 0.01 && (*moved || dx.abs() >= 3.0) {
                 if !*moved {
                     *moved = true;
-                    unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::ShowCursor(false);
-                    }
+                    show_cursor(false);
                 }
                 let (ctrl, _, _) = keys();
                 *acc += if ctrl { dx / 10.0 } else { dx };
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::SetCursorPos(anchor.0, anchor.1);
-                }
+                set_cursor_pos(anchor.0, anchor.1);
                 let (w, f) = (*w, *f0 + *acc / 400.0);
                 set_slider(a, w, f);
             }
@@ -1440,9 +1436,7 @@ pub(super) fn drag_end(a: &mut App) {
     match drag {
         Drag::Value { w, moved, .. } => {
             if moved {
-                unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::ShowCursor(true);
-                }
+                show_cursor(true);
                 invalidate(a);
             } else {
                 // A click: type the value.

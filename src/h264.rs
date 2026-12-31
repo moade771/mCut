@@ -5,6 +5,7 @@
 //! A `Gop` (a key frame and the frames after it) depends on nothing outside it, so each
 //! processor core can work on its own.
 
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 /// Border around the reference picture, for motion that points outside.
@@ -235,6 +236,7 @@ impl Quant {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 macro_rules! transpose {
     ($r:ident) => {{
         let (a, b) = (_mm_unpacklo_epi16($r[0], $r[1]), _mm_unpacklo_epi16($r[2], $r[3]));
@@ -246,6 +248,7 @@ macro_rules! transpose {
 }
 
 /// The difference of two 4 x 4 blocks side by side to the prediction, transformed.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn forward(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: &mut [Block]) {
     unsafe {
@@ -269,8 +272,52 @@ unsafe fn forward(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: &m
     }
 }
 
+/// The difference of two 4 x 4 blocks side by side to the prediction, transformed.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn forward(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: &mut [Block]) {
+    unsafe {
+        let mut r = [[0i16; 8]; 4];
+        for y in 0..4 {
+            for x in 0..8 {
+                r[y][x] = *src.add(y * ss + x) as i16 - *pred.add(y * ps + x) as i16;
+            }
+        }
+        let step = |m: [[i16; 8]; 4]| -> [[i16; 8]; 4] {
+            let mut o = [[0i16; 8]; 4];
+            for x in 0..8 {
+                let s03 = m[0][x].wrapping_add(m[3][x]);
+                let s12 = m[1][x].wrapping_add(m[2][x]);
+                let d03 = m[0][x].wrapping_sub(m[3][x]);
+                let d12 = m[1][x].wrapping_sub(m[2][x]);
+                o[0][x] = s03.wrapping_add(s12);
+                o[1][x] = d03.wrapping_add(d03).wrapping_add(d12);
+                o[2][x] = s03.wrapping_sub(s12);
+                o[3][x] = d03.wrapping_sub(d12.wrapping_add(d12));
+            }
+            o
+        };
+        let r = step(r);
+        let mut t = [[0i16; 8]; 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                t[x][y] = r[y][x];
+                t[x][4 + y] = r[y][4 + x];
+            }
+        }
+        let r = step(t);
+        for y in 0..4 {
+            for x in 0..4 {
+                out[0].0[y * 4 + x] = r[y][x];
+                out[1].0[y * 4 + x] = r[y][4 + x];
+            }
+        }
+    }
+}
+
 /// Quantise in place. What's left: a bit for each coefficient that isn't zero, and bit 16
 /// if one is more than 1. With `DC` the first one is taken out and returned.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn quantise<const DC: bool>(b: &mut Block, q: &Quant, bias: &Block) -> (u32, i16) {
     unsafe {
@@ -298,6 +345,34 @@ fn quantise<const DC: bool>(b: &mut Block, q: &Quant, bias: &Block) -> (u32, i16
     }
 }
 
+/// Quantise in place. What's left: a bit for each coefficient that isn't zero, and bit 16
+/// if one is more than 1. With `DC` the first one is taken out and returned.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn quantise<const DC: bool>(b: &mut Block, q: &Quant, bias: &Block) -> (u32, i16) {
+    let mut dc = 0;
+    if DC {
+        dc = b.0[0];
+        b.0[0] = 0;
+    }
+    let mut left = 0u32;
+    let mut big = false;
+    for i in 0..16 {
+        let v = b.0[i];
+        let a = v.unsigned_abs();
+        let sum = a.saturating_add(bias.0[i] as u16);
+        let l = ((sum as u32 * (q.mf.0[i] as u16) as u32) >> 16) as u16;
+        b.0[i] = if v < 0 { (l as i16).wrapping_neg() } else { l as i16 };
+        if l > 0 {
+            left |= 1u32 << i;
+            if l > 1 {
+                big = true;
+            }
+        }
+    }
+    (left | (big as u32) << 16, dc)
+}
+
 #[inline(always)]
 fn dequantise(b: &Block, q: &Quant) -> Block {
     let mut o = Block::default();
@@ -308,6 +383,7 @@ fn dequantise(b: &Block, q: &Quant) -> Block {
 }
 
 /// Two blocks side by side back to pixels, on top of the prediction.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn inverse(d: &[Block], pred: *const u8, ps: usize, dst: *mut u8, ds: usize) {
     unsafe {
@@ -330,7 +406,53 @@ unsafe fn inverse(d: &[Block], pred: *const u8, ps: usize, dst: *mut u8, ds: usi
     }
 }
 
+/// Two blocks side by side back to pixels, on top of the prediction.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn inverse(d: &[Block], pred: *const u8, ps: usize, dst: *mut u8, ds: usize) {
+    unsafe {
+        let mut r = [[0i16; 8]; 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                r[y][x] = d[0].0[y * 4 + x];
+                r[y][4 + x] = d[1].0[y * 4 + x];
+            }
+        }
+        let step = |w: [[i16; 8]; 4]| -> [[i16; 8]; 4] {
+            let mut o = [[0i16; 8]; 4];
+            for x in 0..8 {
+                let e0 = w[0][x].wrapping_add(w[2][x]);
+                let e1 = w[0][x].wrapping_sub(w[2][x]);
+                let e2 = (w[1][x] >> 1).wrapping_sub(w[3][x]);
+                let e3 = w[1][x].wrapping_add(w[3][x] >> 1);
+                o[0][x] = e0.wrapping_add(e3);
+                o[1][x] = e1.wrapping_add(e2);
+                o[2][x] = e1.wrapping_sub(e2);
+                o[3][x] = e0.wrapping_sub(e3);
+            }
+            o
+        };
+        let r = step(r);
+        let mut t = [[0i16; 8]; 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                t[x][y] = r[y][x];
+                t[x][4 + y] = r[y][4 + x];
+            }
+        }
+        let r = step(t);
+        for y in 0..4 {
+            for x in 0..8 {
+                let p = *pred.add(y * ps + x) as i16;
+                let v = p.wrapping_add((r[y][x].wrapping_add(32)) >> 6);
+                *dst.add(y * ds + x) = v.clamp(0, 255) as u8;
+            }
+        }
+    }
+}
+
 /// Sum of differences of 8 pixels in each of `rows` (an even number).
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn sad8(a: *const u8, sa: usize, b: *const u8, sb: usize, rows: usize) -> u32 {
     unsafe {
@@ -343,7 +465,25 @@ unsafe fn sad8(a: *const u8, sa: usize, b: *const u8, sb: usize, rows: usize) ->
     }
 }
 
+/// Sum of differences of 8 pixels in each of `rows` (an even number).
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn sad8(a: *const u8, sa: usize, b: *const u8, sb: usize, rows: usize) -> u32 {
+    unsafe {
+        let mut sum = 0u32;
+        for y in 0..rows {
+            let pa = a.add(y * sa);
+            let pb = b.add(y * sb);
+            for x in 0..8 {
+                sum += (*pa.add(x)).abs_diff(*pb.add(x)) as u32;
+            }
+        }
+        sum
+    }
+}
+
 /// Sum of differences of a 16 x 16 block.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize) -> u32 {
     unsafe {
@@ -352,6 +492,23 @@ unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize) -> u32 {
             t = _mm_add_epi32(t, _mm_sad_epu8(_mm_loadu_si128(a.add(y * sa) as _), _mm_loadu_si128(b.add(y * sb) as _)));
         }
         (_mm_cvtsi128_si32(t) + _mm_extract_epi16(t, 4)) as u32
+    }
+}
+
+/// Sum of differences of a 16 x 16 block.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize) -> u32 {
+    unsafe {
+        let mut sum = 0u32;
+        for y in 0..16 {
+            let pa = a.add(y * sa);
+            let pb = b.add(y * sb);
+            for x in 0..16 {
+                sum += (*pa.add(x)).abs_diff(*pb.add(x)) as u32;
+            }
+        }
+        sum
     }
 }
 
@@ -685,17 +842,24 @@ impl Gop {
             let a = (y + PAD / 2) * self.src.s[1] + PAD / 2;
             let s = &nv12[w * h + y.min(ch - 1) * w..][..cw * 2];
             let (du, dv) = (&mut u[a..a + self.mw * 8], &mut v[a..a + self.mw * 8]);
-            let fast = cw / 16 * 16;
-            for i in (0..fast).step_by(16) {
-                // (in bounds: `fast` is at most the length of each)
-                unsafe {
-                    let low = _mm_set1_epi16(255);
-                    let (a, b) = (_mm_loadu_si128(s.as_ptr().add(i * 2) as _), _mm_loadu_si128(s.as_ptr().add(i * 2 + 16) as _));
-                    _mm_storeu_si128(du.as_mut_ptr().add(i) as _, _mm_packus_epi16(_mm_and_si128(a, low), _mm_and_si128(b, low)));
-                    _mm_storeu_si128(dv.as_mut_ptr().add(i) as _, _mm_packus_epi16(_mm_srli_epi16(a, 8), _mm_srli_epi16(b, 8)));
+            #[cfg(target_arch = "x86_64")]
+            {
+                let fast = cw / 16 * 16;
+                for i in (0..fast).step_by(16) {
+                    // (in bounds: `fast` is at most the length of each)
+                    unsafe {
+                        let low = _mm_set1_epi16(255);
+                        let (a, b) = (_mm_loadu_si128(s.as_ptr().add(i * 2) as _), _mm_loadu_si128(s.as_ptr().add(i * 2 + 16) as _));
+                        _mm_storeu_si128(du.as_mut_ptr().add(i) as _, _mm_packus_epi16(_mm_and_si128(a, low), _mm_and_si128(b, low)));
+                        _mm_storeu_si128(dv.as_mut_ptr().add(i) as _, _mm_packus_epi16(_mm_srli_epi16(a, 8), _mm_srli_epi16(b, 8)));
+                    }
+                }
+                for i in fast..cw {
+                    (du[i], dv[i]) = (s[i * 2], s[i * 2 + 1]);
                 }
             }
-            for i in fast..cw {
+            #[cfg(not(target_arch = "x86_64"))]
+            for i in 0..cw {
                 (du[i], dv[i]) = (s[i * 2], s[i * 2 + 1]);
             }
             let (eu, ev) = (du[cw - 1], dv[cw - 1]);
@@ -1093,20 +1257,36 @@ impl Gop {
         let s = self.old.s;
         unsafe {
             let p = self.old.p[0].as_ptr().add(self.old.at(0, x, y)).offset((mv.y >> 2) as isize * s[0] as isize + (mv.x >> 2) as isize);
+            #[cfg(target_arch = "x86_64")]
             for i in 0..16 {
                 _mm_storeu_si128(m.pred[0].as_mut_ptr().add(i * 16) as _, _mm_loadu_si128(p.add(i * s[0]) as _));
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            for i in 0..16 {
+                std::ptr::copy_nonoverlapping(p.add(i * s[0]), m.pred[0].as_mut_ptr().add(i * 16), 16);
             }
             // Colours have half the pixels, so odd ones fall between two.
             let (right, down) = ((mv.x >> 2 & 1) as usize, (mv.y >> 2 & 1) as usize * s[1]);
             for i in 1..3 {
                 let p = self.old.p[i].as_ptr().add(self.old.at(i, x, y)).offset((mv.y >> 3) as isize * s[1] as isize + (mv.x >> 3) as isize);
-                let (z, two) = (_mm_setzero_si128(), _mm_set1_epi16(2));
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let (z, two) = (_mm_setzero_si128(), _mm_set1_epi16(2));
+                    for r in 0..8 {
+                        let q = p.add(r * s[1]);
+                        let get = |o: usize| _mm_unpacklo_epi8(_mm_loadl_epi64(q.add(o) as _), z);
+                        let sum = _mm_add_epi16(_mm_add_epi16(get(0), get(right)), _mm_add_epi16(get(down), get(down + right)));
+                        let v = _mm_srli_epi16(_mm_add_epi16(sum, two), 2);
+                        _mm_storel_epi64(m.pred[i].as_mut_ptr().add(r * 8) as _, _mm_packus_epi16(v, v));
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
                 for r in 0..8 {
                     let q = p.add(r * s[1]);
-                    let get = |o: usize| _mm_unpacklo_epi8(_mm_loadl_epi64(q.add(o) as _), z);
-                    let sum = _mm_add_epi16(_mm_add_epi16(get(0), get(right)), _mm_add_epi16(get(down), get(down + right)));
-                    let v = _mm_srli_epi16(_mm_add_epi16(sum, two), 2);
-                    _mm_storel_epi64(m.pred[i].as_mut_ptr().add(r * 8) as _, _mm_packus_epi16(v, v));
+                    for c in 0..8 {
+                        let sum = *q.add(c) as u16 + *q.add(c + right) as u16 + *q.add(c + down) as u16 + *q.add(c + down + right) as u16;
+                        m.pred[i][r * 8 + c] = ((sum + 2) >> 2) as u8;
+                    }
                 }
             }
         }
@@ -1124,7 +1304,10 @@ fn worth(left: &[u32]) -> bool {
 unsafe fn copy8(s: *const u8, ss: usize, d: *mut u8, ds: usize, rows: usize) {
     unsafe {
         for y in 0..rows {
+            #[cfg(target_arch = "x86_64")]
             _mm_storel_epi64(d.add(y * ds) as _, _mm_loadl_epi64(s.add(y * ss) as _));
+            #[cfg(not(target_arch = "x86_64"))]
+            std::ptr::copy_nonoverlapping(s.add(y * ss), d.add(y * ds), 8);
         }
     }
 }

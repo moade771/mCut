@@ -9,9 +9,50 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tiny_skia::*;
+#[cfg(windows)]
 use windows::Win32::Foundation::{COLORREF, RECT};
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::*;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+
+#[cfg(windows)]
+pub type SurfaceDc = HDC;
+#[cfg(not(windows))]
+pub type SurfaceDc = ();
+
+#[cfg(windows)]
+pub type FontHandle = HFONT;
+#[cfg(not(windows))]
+pub type FontHandle = *mut std::ffi::c_void;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn mcut_ct_font_new(family: *const std::ffi::c_char, px: f32, weight: i32, italic: bool) -> *mut std::ffi::c_void;
+    fn mcut_ct_font_release(font: *mut std::ffi::c_void);
+    fn mcut_ct_measure_width(font: *mut std::ffi::c_void, utf8: *const std::ffi::c_char, len: usize, tracking: f32) -> f32;
+    fn mcut_ct_draw_ui_text(
+        buf: *mut u8,
+        buf_w: u32,
+        buf_h: u32,
+        font: *mut std::ffi::c_void,
+        utf8: *const std::ffi::c_char,
+        len: usize,
+        rx: i32,
+        ry: i32,
+        rw: i32,
+        rh: i32,
+        rgb_color: u32,
+        align: i32,
+        wrap: bool,
+        rtl: bool,
+        has_clip: bool,
+        cx: i32,
+        cy: i32,
+        cw: i32,
+        ch: i32,
+    );
+}
 
 /// Colour from RGB(A), pre-swapped for the BGRA surface.
 pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
@@ -381,6 +422,14 @@ pub fn set_theme(i: usize) {
 
 pub fn th() -> &'static Theme {
     &THEMES[THEME.load(Ordering::Relaxed)]
+}
+
+impl Theme {
+    /// Top bar colour as 0xRRGGBB (used to tint the native macOS title bar to match the theme).
+    pub fn bar_rgb(&self) -> u32 {
+        let b = self.bar.0;
+        ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | (b[2] as u32)
+    }
 }
 
 /// Text on top of the glossy blue selection (flat themes: `th().on_sel`).
@@ -1116,8 +1165,9 @@ impl<'a> Canvas<'a> {
 
     // ---------------------------------------------------------- present
 
-    /// Draw queued text with GDI onto `hdc` (which has our DIB selected).
-    pub fn flush_text(&mut self, hdc: HDC, fonts: &Fonts) {
+    /// Draw queued text onto the canvas surface (GDI on Windows, CoreText on macOS).
+    #[cfg(windows)]
+    pub fn flush_text(&mut self, hdc: SurfaceDc, fonts: &Fonts) {
         let _t = crate::prof::time("ui.flush_text");
         let shadow = th().shadow;
         let s = self.scale;
@@ -1191,23 +1241,107 @@ impl<'a> Canvas<'a> {
             SelectObject(hdc, old_font);
         }
     }
+
+    /// Draw queued text onto the BGRA pixel buffer using CoreText on macOS.
+    #[cfg(target_os = "macos")]
+    pub fn flush_text(&mut self, _dc: SurfaceDc, fonts: &Fonts) {
+        let _t = crate::prof::time("ui.flush_text");
+        let shadow = th().shadow;
+        let s = self.scale;
+        let (pw, ph) = (self.pm.width(), self.pm.height());
+        let (pwi, phi) = (pw as i32, ph as i32);
+        let rtl = self.rtl;
+        let buf = self.pm.data_mut();
+        for t in self.texts.drain(..) {
+            let left = (t.r.x * s) as i32;
+            let top = (t.r.y * s) as i32;
+            let right = ((t.r.x + t.r.w) * s) as i32;
+            let bottom = ((t.r.y + t.r.h) * s) as i32;
+            let (cl, ct, cr, cb) = t.clip.unwrap_or((0, 0, pwi, phi));
+            if right <= cl.max(0) || left >= cr.min(pwi) || bottom <= ct.max(0) || top >= cb.min(phi) || right <= left || bottom <= top {
+                continue;
+            }
+            let (has_clip, cx, cy, cw, ch) = match t.clip {
+                Some((l, tp, r, b)) => (true, l, tp, (r - l).max(0), (b - tp).max(0)),
+                None => (false, 0, 0, 0, 0),
+            };
+            let align = match t.align {
+                Align::Left => 0,
+                Align::Center => 1,
+                Align::Right => 2,
+            };
+            let font = fonts.get(t.font);
+            let rw = right - left;
+            let rh = bottom - top;
+            if t.shadow {
+                unsafe {
+                    mcut_ct_draw_ui_text(
+                        buf.as_mut_ptr(),
+                        pw,
+                        ph,
+                        font,
+                        t.s.as_ptr() as *const std::ffi::c_char,
+                        t.s.len(),
+                        left + 1,
+                        top + 1,
+                        rw,
+                        rh,
+                        shadow,
+                        align,
+                        t.wrap,
+                        rtl,
+                        has_clip,
+                        cx,
+                        cy,
+                        cw,
+                        ch,
+                    );
+                }
+            }
+            unsafe {
+                mcut_ct_draw_ui_text(
+                    buf.as_mut_ptr(),
+                    pw,
+                    ph,
+                    font,
+                    t.s.as_ptr() as *const std::ffi::c_char,
+                    t.s.len(),
+                    left,
+                    top,
+                    rw,
+                    rh,
+                    t.color,
+                    align,
+                    t.wrap,
+                    rtl,
+                    has_clip,
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                );
+            }
+        }
+    }
 }
 
 /// 0xRRGGBB -> GDI COLORREF (0x00BBGGRR).
+#[cfg(windows)]
 pub fn colorref(c: u32) -> COLORREF {
     COLORREF(((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF))
 }
 
 pub struct Fonts {
-    normal: HFONT,
-    bold: HFONT,
-    small: HFONT,
-    title: HFONT,
-    big: HFONT,
-    mono: HFONT,
+    normal: FontHandle,
+    bold: FontHandle,
+    small: FontHandle,
+    title: FontHandle,
+    big: FontHandle,
+    mono: FontHandle,
 }
 
 impl Fonts {
+    #[cfg(windows)]
     pub fn new(scale: f32) -> Self {
         let mk_face = |px: f32, weight: i32, face: PCWSTR| unsafe {
             CreateFontW(
@@ -1238,7 +1372,24 @@ impl Fonts {
         }
     }
 
-    pub fn get(&self, f: Font) -> HFONT {
+    #[cfg(target_os = "macos")]
+    pub fn new(scale: f32) -> Self {
+        let mk_face = |px: f32, weight: i32, face: &str| unsafe {
+            let c = std::ffi::CString::new(face).unwrap();
+            mcut_ct_font_new(c.as_ptr(), (px * scale).max(6.0), weight, false)
+        };
+        let mk = |px: f32, weight: i32| mk_face(px, weight, "Segoe UI");
+        Self {
+            normal: mk(12.5, 400),
+            bold: mk(12.5, 700),
+            small: mk(11.0, 400),
+            title: mk(20.0, 700),
+            big: mk(14.5, 600),
+            mono: mk_face(13.0, 600, "Consolas"),
+        }
+    }
+
+    pub fn get(&self, f: Font) -> FontHandle {
         match f {
             Font::Normal => self.normal,
             Font::Bold => self.bold,
@@ -1249,12 +1400,35 @@ impl Fonts {
         }
     }
 
-    pub fn normal(&self) -> HFONT {
+    pub fn normal(&self) -> FontHandle {
         self.normal
+    }
+
+    /// Width of `s` in device pixels.
+    pub fn measure_width(&self, f: Font, s: &str) -> f32 {
+        if s.is_empty() {
+            return 0.0;
+        }
+        #[cfg(windows)]
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, self.get(f).into());
+            let w: Vec<u16> = s.encode_utf16().collect();
+            let mut sz = windows::Win32::Foundation::SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, &w, &mut sz);
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            sz.cx as f32
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            mcut_ct_measure_width(self.get(f), s.as_ptr() as *const std::ffi::c_char, s.len(), 0.0)
+        }
     }
 }
 
-/// A 32-bit top-down DIB section tiny-skia can draw into directly.
+/// A 32-bit top-down BGRA surface tiny-skia can draw into directly.
+#[cfg(windows)]
 pub struct Surface {
     pub dc: HDC,
     bmp: HBITMAP,
@@ -1264,6 +1438,15 @@ pub struct Surface {
     pub h: u32,
 }
 
+#[cfg(target_os = "macos")]
+pub struct Surface {
+    pub dc: SurfaceDc,
+    bits: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[cfg(windows)]
 impl Surface {
     pub fn new(w: u32, h: u32) -> Option<Self> {
         unsafe {
@@ -1300,16 +1483,44 @@ impl Surface {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl Surface {
+    pub fn new(w: u32, h: u32) -> Option<Self> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        Some(Self { dc: (), bits: vec![0u8; len], w, h })
+    }
+
+    pub fn pixmap(&mut self) -> PixmapMut<'_> {
+        PixmapMut::from_bytes(&mut self.bits, self.w, self.h).expect("surface size")
+    }
+
+    /// The raw BGRA pixels (top-down rows, `w * 4` bytes each).
+    pub fn bytes(&mut self) -> &mut [u8] {
+        &mut self.bits
+    }
+}
+
 impl Drop for Fonts {
     fn drop(&mut self) {
+        #[cfg(windows)]
         unsafe {
             for f in [self.normal, self.bold, self.small, self.title, self.big, self.mono] {
                 let _ = DeleteObject(f.into());
             }
         }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            for f in [self.normal, self.bold, self.small, self.title, self.big, self.mono] {
+                mcut_ct_font_release(f);
+            }
+        }
     }
 }
 
+#[cfg(windows)]
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
